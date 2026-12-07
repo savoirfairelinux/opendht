@@ -21,7 +21,7 @@ RUN cd opendht && mkdir build && cd build \
                 -DOPENDHT_SYSTEMD=On \
 	&& ninja && ninja install
 
-FROM alpine:3.24 AS install
+FROM alpine:3.25 AS install
 COPY --from=build /install /
 RUN apk add --no-cache \
         libstdc++ \
