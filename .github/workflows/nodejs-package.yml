@@ -53,8 +53,6 @@ jobs:
             container: ghcr.io/${{ github.repository }}/opendht-deps-noble:latest
           - os: macos-15
             target: darwin-arm64
-          - os: macos-15-intel
-            target: darwin-x64
           - os: windows-2022
             target: win32-x64
     env:
