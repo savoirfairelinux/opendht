@@ -1662,7 +1662,17 @@ gnutls_ocsp_cert_status_t
 OcspResponse::getCertificateStatus() const
 {
     unsigned int status;
-    int ret = gnutls_ocsp_resp_get_single(response, 0, NULL, NULL, NULL, NULL, &status, NULL, NULL, NULL, NULL);
+    int ret = gnutls_ocsp_resp_get_single(response, 
+                                          0, 
+                                          NULL, 
+                                          NULL, 
+                                          NULL, 
+                                          NULL, 
+                                          reinterpret_cast<gnutls_ocsp_cert_status_t*>(&status), 
+                                          NULL, 
+                                          NULL, 
+                                          NULL, 
+                                          NULL);
     if (ret < 0)
         throw CryptoException(gnutls_strerror(ret));
     return (gnutls_ocsp_cert_status_t) status;
@@ -1721,7 +1731,7 @@ OcspResponse::verifyDirect(const Certificate& crt, const Blob& nonce)
 
     // Check certificate revocation status
     unsigned int status_ocsp;
-    ret = gnutls_ocsp_resp_get_single(response, 0, NULL, NULL, NULL, NULL, &status_ocsp, NULL, NULL, NULL, NULL);
+    ret = gnutls_ocsp_resp_get_single(response, 0, NULL, NULL, NULL, NULL, (gnutls_ocsp_cert_status_t*) &status_ocsp, NULL, NULL, NULL, NULL);
     if (ret < 0)
         throw CryptoException(gnutls_strerror(ret));
     return (gnutls_ocsp_cert_status_t) status_ocsp;
