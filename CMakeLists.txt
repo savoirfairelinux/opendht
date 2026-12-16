@@ -12,7 +12,7 @@ endif()
 set (opendht_VERSION_MAJOR 4)
 set (opendht_VERSION_MINOR 5.0)
 set (opendht_VERSION ${opendht_VERSION_MAJOR}.${opendht_VERSION_MINOR})
-set (PACKAGE_VERSION "${opendht_VERSION}-rc.3")
+set (PACKAGE_VERSION "${opendht_VERSION}-rc.4")
 set (VERSION "${PACKAGE_VERSION}")
 project (opendht
     VERSION ${opendht_VERSION}
