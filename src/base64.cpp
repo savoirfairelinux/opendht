@@ -15,6 +15,7 @@ namespace dht {
 
 using namespace std::literals;
 
+#if defined(_MSC_VER)
 static std::string error_to_string(simdutf::error_code err) {
     switch (err) {
         case simdutf::SUCCESS: return "Success";
@@ -32,6 +33,7 @@ static std::string error_to_string(simdutf::error_code err) {
         default: return "Unknown error";
     }
 }
+#endif
 
 std::string
 base64_encode(const std::vector<unsigned char>& str)
@@ -47,7 +49,11 @@ base64_decode(std::string_view str)
     std::vector<unsigned char> buffer(simdutf::maximal_binary_length_from_base64(str.data(), str.size()));
     simdutf::result r = simdutf::base64_to_binary(str.data(), str.size(), (char*) buffer.data());
     if (r.error) {
+    #if defined(_MSC_VER)
         throw std::invalid_argument(concat("Invalid base64 input: "sv, error_to_string(r.error)));
+    #else
+        throw std::invalid_argument(concat("Invalid base64 input: "sv, simdutf::error_to_string(r.error)));
+    #endif
     } else {
         buffer.resize(r.count);
     }
@@ -59,6 +65,7 @@ base64_default_or_url_decode(std::string_view str)
 {
     std::vector<unsigned char> buffer(simdutf::maximal_binary_length_from_base64(str.data(), str.size()));
     simdutf::result r = simdutf::base64_to_binary(str.data(),
+    #if defined(_MSC_VER)
                                                    str.size(),
                                                    (char*) buffer.data(),
                                                    simdutf::base64_default);
@@ -68,6 +75,11 @@ base64_default_or_url_decode(std::string_view str)
                                       (char*) buffer.data(),
                                       simdutf::base64_url);
     }
+    #else
+                                                   str.size(),
+                                                   (char*) buffer.data(),
+                                                   simdutf::base64_options::base64_default_or_url);
+    #endif
     if (r.error) {
         throw std::invalid_argument(concat("Invalid base64 input: "sv, error_to_string(r.error)));
     } else {
