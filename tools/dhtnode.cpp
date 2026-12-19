@@ -13,6 +13,7 @@ extern "C" {
 #include <ConsoleApi2.h>
 #endif
 
+#include <future>
 #include <set>
 #include <thread> // std::this_thread::sleep_for
 
@@ -583,6 +584,10 @@ main(int argc, char** argv)
     setupSignals();
 
     auto node = std::make_shared<DhtRunner>();
+#ifdef OPENDHT_PROXY_SERVER
+    // Pending DHT callbacks still use the proxy until the runner has joined.
+    std::map<in_port_t, std::unique_ptr<DhtProxyServer>> proxies;
+#endif
     try {
         auto dhtConf = getDhtConfig(params);
         node->run(params.port, dhtConf.first, std::move(dhtConf.second));
@@ -592,9 +597,6 @@ main(int argc, char** argv)
             node->bootstrap(params.bootstrap);
         }
 
-#ifdef OPENDHT_PROXY_SERVER
-        std::map<in_port_t, std::unique_ptr<DhtProxyServer>> proxies;
-#endif
         if (params.proxyserver or params.proxyserverssl) {
 #ifdef OPENDHT_PROXY_SERVER
             ProxyServerConfig serverConfig;
@@ -639,20 +641,14 @@ main(int argc, char** argv)
         std::cerr << std::endl << e.what() << std::endl;
     }
 
-    std::condition_variable cv;
-    std::mutex m;
-    bool done {false};
-
-    node->shutdown([&]() {
-        done = true;
-        cv.notify_all();
-    });
-
-    // wait for shutdown
-    std::unique_lock lk(m);
-    cv.wait(lk, [&]() { return done; });
-
+    std::promise<void> shutdownDone;
+    auto stopped = shutdownDone.get_future();
+    node->shutdown([&shutdownDone] { shutdownDone.set_value(); });
+    stopped.wait();
     node->join();
+#ifdef OPENDHT_PROXY_SERVER
+    proxies.clear();
+#endif
 #ifdef _MSC_VER
     gnutls_global_deinit();
 #endif
