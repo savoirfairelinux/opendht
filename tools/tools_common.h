@@ -45,7 +45,9 @@
 #include <signal.h>
 #include <unistd.h>
 
+#include <cstdlib>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <chrono>
 #include <mutex>
@@ -141,6 +143,7 @@ struct dht_params
     std::string proxyclient {};
     std::string proxy_address {};
     std::string pushserver {};
+    dht::h256 push_audit_client {};
     std::string devicekey {};
     std::string bundle_id {};
     std::string persist_path {};
@@ -250,6 +253,7 @@ static const constexpr struct option long_options[] = {
     {"proxy-privkey-password", required_argument, nullptr, 'M'},
     {"proxyclient",            required_argument, nullptr, 'C'},
     {"pushserver",             required_argument, nullptr, 'y'},
+    {"push-audit-client",      required_argument, nullptr, 'A'},
     {"devicekey",              required_argument, nullptr, 'z'},
     {"bundleid",               required_argument, nullptr, 'u'},
     {"version",                no_argument,       nullptr, 'V'},
@@ -294,6 +298,24 @@ parseArgs(int argc, char** argv)
             break;
         case 'y':
             params.pushserver = optarg;
+            break;
+        case 'A': {
+#if defined(OPENDHT_PROXY_SERVER) && defined(OPENDHT_PUSH_NOTIFICATIONS)
+            const std::string_view digest(optarg);
+            params.push_audit_client = dht::h256(digest);
+            if (digest.size() != 2 * dht::h256::size() || !params.push_audit_client) {
+                std::cerr << "--push-audit-client requires a nonzero SHA-256 hex digest" << std::endl;
+                std::exit(EXIT_FAILURE);
+            }
+            break;
+#else
+            std::cerr << "--push-audit-client requires proxy server and push notification support" << std::endl;
+            std::exit(EXIT_FAILURE);
+#endif
+        }
+        case '?':
+            if (optopt == 'A')
+                std::exit(EXIT_FAILURE);
             break;
         case 'C':
             params.proxyclient = optarg;

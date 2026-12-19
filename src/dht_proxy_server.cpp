@@ -10,6 +10,7 @@
 #include "default_types.h"
 #include "dhtrunner.h"
 #include "base64.h"
+#include "log.h"
 
 #include <msgpack.hpp>
 #include <json/json.h>
@@ -17,6 +18,7 @@
 #include <chrono>
 #include <functional>
 #include <limits>
+#include <utility>
 #include <iostream>
 #include <fstream>
 
@@ -275,6 +277,13 @@ DhtProxyServer::DhtProxyServer(const std::shared_ptr<DhtRunner>& dht,
 {
     if (not dht_)
         throw std::invalid_argument("A DHT instance must be provided");
+
+#ifdef OPENDHT_PUSH_NOTIFICATIONS
+    if (config.pushAuditClient) {
+        pushAuditClient_ = config.pushAuditClient;
+        pushAuditLogger_ = logger_ ? logger_ : log::getStdLogger();
+    }
+#endif
 
     if (logger_)
         logger_->debug("[proxy:server] [init] running on {:d}", config.port);
@@ -907,7 +916,7 @@ DhtProxyServer::pingPush(restinio::request_handle_t request, restinio::router::r
         Json::Value json;
         json["to"] = root["client_id"];
         json["pong"] = true;
-        sendPushNotification(pushToken, std::move(json), type, true, topic);
+        sendPushNotification(pushToken, std::move(json), type, true, topic, "ping");
     } catch (...) {
         return serverError(*request);
     }
@@ -1111,7 +1120,7 @@ DhtProxyServer::handleNotifyPushListenExpire(const asio::error_code& ec,
     }
     if (logger_)
         logger_->debug("[proxy:server] [subscribe] sending refresh to {} token", pushToken);
-    sendPushNotification(pushToken, jsonProvider(), type, false, topic);
+    sendPushNotification(pushToken, jsonProvider(), type, false, topic, "renewal");
 }
 
 void
@@ -1179,12 +1188,15 @@ DhtProxyServer::handlePushListen(const InfoHash& infoHash,
     // streaming from the iOS notification extension in order to filter out unwanted values.
     std::string ids;
     std::string pushTypes;
+    bool hasCall = false;
     for (const auto& value : values) {
         if (!ids.empty()) {
             ids += ",";
             pushTypes += ",";
         }
         pushTypes += value->pushType;
+        if (pushAuditLogger_ && (value->pushType == "audioCall" || value->pushType == "videoCall"))
+            hasCall = true;
         ids += std::to_string(value->id);
     }
     json["ids"] = ids;
@@ -1209,17 +1221,42 @@ DhtProxyServer::handlePushListen(const InfoHash& infoHash,
                        minPriority,
                        values.size());
 
-    sendPushNotification(pushToken, std::move(json), type, !expired and minPriority == 0, topic);
+    const auto kind = expired ? "expired" : hasCall ? "call" : "values";
+    sendPushNotification(pushToken, std::move(json), type, !expired and minPriority == 0, topic, kind);
 
     return true;
 }
 
 void
-DhtProxyServer::sendPushNotification(
-    const std::string& token, Json::Value&& json, PushType type, bool highPriority, const std::string& topic)
+DhtProxyServer::sendPushNotification(const std::string& token,
+                                     Json::Value&& json,
+                                     PushType type,
+                                     bool highPriority,
+                                     const std::string& topic,
+                                     std::string_view kind)
 {
-    if (pushServer_.empty() && type != PushType::UnifiedPush)
+    const auto priority = highPriority ? "high" : "normal";
+    std::string auditId;
+    if (pushAuditLogger_ && type == PushType::Android && std::as_const(json)["to"].isString()) {
+        try {
+            const auto client = json["to"].asString();
+            if (!client.empty() && h256::get(client) == pushAuditClient_) {
+                auditId = "dht-" + Hash<16>::getRandom().toString();
+                pushAuditLogger_->debug("push_audit notif_id={} stage=proxy_attempt priority={} kind={}",
+                                        auditId,
+                                        priority,
+                                        kind);
+            }
+        } catch (const std::runtime_error&) {
+            // A hash or random source failure must not prevent the push.
+            pushAuditLogger_->error("push_audit stage=proxy_audit_error");
+        }
+    }
+    if (pushServer_.empty() && type != PushType::UnifiedPush) {
+        if (!auditId.empty())
+            pushAuditLogger_->error("push_audit notif_id={} stage=proxy_no_gateway", auditId);
         return;
+    }
 
     unsigned reqid = 0;
     try {
@@ -1281,10 +1318,7 @@ DhtProxyServer::sendPushNotification(
             tokens[0] = token;
             notification["tokens"] = std::move(tokens);
             // gorush platform codes: 1 = iOS (APNs), 2 = Android (FCM), 3 = Huawei (HMS)
-            notification["platform"] = type == PushType::Android  ? 2
-                                       : type == PushType::Huawei ? 3
-                                                                  : 1;
-            auto priority = highPriority ? "high" : "normal";
+            notification["platform"] = type == PushType::Android ? 2 : type == PushType::Huawei ? 3 : 1;
             if (type == PushType::Huawei) {
                 // HMS carries the payload as a serialized JSON string in its own field:
                 // the generic "data" object is ignored for this platform by gorush.
@@ -1292,6 +1326,9 @@ DhtProxyServer::sendPushNotification(
                 notification["huawei_ttl"] = "86400s"; // time to live = 24 hours
                 notification["priority"] = priority;
             } else if (type == PushType::Android) {
+                // Keep the correlation ID in gorush's envelope, not in the FCM data.
+                if (!auditId.empty())
+                    notification["notif_id"] = auditId;
                 notification["data"] = std::move(json);
                 Json::Value androidConfig(Json::objectValue);
                 androidConfig["priority"] = priority;
@@ -1326,14 +1363,24 @@ DhtProxyServer::sendPushNotification(
             request->set_body(Json::writeString(jsonBuilder_, content));
         }
 
-        request->add_on_state_change_callback([this, reqid](http::Request::State state, const http::Response& response) {
-            if (state == http::Request::State::DONE) {
+        request->add_on_state_change_callback(
+            [this, reqid, auditId](http::Request::State state, const http::Response& response) {
+                if (state != http::Request::State::DONE)
+                    return;
+                if (!auditId.empty()) {
+                    const auto stage = response.aborted       ? "proxy_aborted"
+                                       : response.status_code ? "proxy_http"
+                                                              : "proxy_transport_error";
+                    pushAuditLogger_->debug("push_audit notif_id={} stage={} status={}",
+                                            auditId,
+                                            stage,
+                                            response.status_code);
+                }
                 if (logger_ and response.status_code != 200)
                     logger_->error("[proxy:server] [notification] push failed: {}", response.status_code);
                 std::lock_guard l(requestLock_);
                 requests_.erase(reqid);
-            }
-        });
+            });
         {
             std::lock_guard l(requestLock_);
             requests_[reqid] = request;
@@ -1358,6 +1405,8 @@ DhtProxyServer::sendPushNotification(
             break;
         }
     } catch (const std::exception& e) {
+        if (!auditId.empty())
+            pushAuditLogger_->error("push_audit notif_id={} stage=proxy_exception", auditId);
         if (logger_)
             logger_->error("[proxy:server] [notification] error send push: {}", e.what());
         if (reqid) {

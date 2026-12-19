@@ -38,7 +38,8 @@ print_usage()
 {
     std::cout
         << "Usage: dhtnode [-v [-l logfile]] [-i] [-d] [-n network_id] [-p local_port] [-b bootstrap_host[:port]] "
-           "[--proxyserver local_port] [--proxyserverssl local_port] [--bundleid bundleid] [--pushserver endpoint]"
+           "[--proxyserver local_port] [--proxyserverssl local_port] [--bundleid bundleid] [--pushserver endpoint] "
+           "[--push-audit-client client_id_sha256]"
         << std::endl
         << std::endl;
     print_info();
@@ -233,6 +234,7 @@ cmd_loop(std::shared_ptr<DhtRunner>& node,
                 ProxyServerConfig serverConfig;
                 serverConfig.port = port;
                 serverConfig.pushServer = pushServer;
+                serverConfig.pushAuditClient = params.push_audit_client;
                 proxies.emplace(port, std::make_unique<DhtProxyServer>(node, serverConfig));
             } catch (...) {
             }
@@ -250,6 +252,7 @@ cmd_loop(std::shared_ptr<DhtRunner>& node,
                     serverConfig.identity = params.proxy_id;
                     serverConfig.port = port;
                     serverConfig.pushServer = pushServer;
+                    serverConfig.pushAuditClient = params.push_audit_client;
                     proxies.emplace(port, std::make_unique<DhtProxyServer>(node, serverConfig));
                 } else {
                     std::cerr << "Missing Identity private key or certificate" << std::endl;
@@ -599,6 +602,7 @@ main(int argc, char** argv)
 #ifdef OPENDHT_PROXY_SERVER
             ProxyServerConfig serverConfig;
             serverConfig.pushServer = params.pushserver;
+            serverConfig.pushAuditClient = params.push_audit_client;
             serverConfig.bundleId = params.bundle_id;
             serverConfig.address = params.proxy_address;
             if (params.proxyserverssl and params.proxy_id.first and params.proxy_id.second) {
