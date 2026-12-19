@@ -46,6 +46,7 @@ class DhtRunnerTester : public CppUnit::TestFixture
     CPPUNIT_TEST(testBootstrapThenPutNoRace);
     CPPUNIT_TEST(testBootstrapMissingNodeThenPutFails);
     CPPUNIT_TEST(testShutdownCompletesWithPendingPut);
+    CPPUNIT_TEST(testShutdownAfterCancelledPut);
     CPPUNIT_TEST(testSavedPortFallback);
     CPPUNIT_TEST(testGetAfterListen);
     CPPUNIT_TEST(testListenDuplicatePut);
@@ -98,6 +99,7 @@ public:
     void testBootstrapThenPutNoRace();
     void testBootstrapMissingNodeThenPutFails();
     void testShutdownCompletesWithPendingPut();
+    void testShutdownAfterCancelledPut();
     void testSavedPortFallback();
     void testGetAfterListen();
     void testListenDuplicatePut();
