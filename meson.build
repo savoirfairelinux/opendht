@@ -377,6 +377,13 @@ if get_option('tests').enabled()
     endif
 
     if get_option('proxy_server').enabled()
+        if get_option('tools').enabled() and host_machine.system() != 'windows' and not meson.is_cross_build()
+            python3 = find_program('python3', required: false)
+            if python3.found()
+                test('DhtnodeShutdown', python3,
+                    args: [files('tests/test_dhtnode_shutdown.py')[0], dhtnode], timeout: 60)
+            endif
+        endif
         test_proxy = executable(
             'test_dhtproxy',
             'tests/test_dhtproxy.cpp',
