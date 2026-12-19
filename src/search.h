@@ -668,9 +668,13 @@ struct Dht::Search
     bool cancelPut(Value::Id vid)
     {
         bool canceled {false};
+        std::vector<DoneCallback> pending;
         for (auto it = announce.begin(); it != announce.end();) {
             if (it->value->id == vid) {
                 canceled = true;
+                pending.insert(pending.end(),
+                               std::make_move_iterator(it->callbacks.begin()),
+                               std::make_move_iterator(it->callbacks.end()));
                 it = announce.erase(it);
             } else
                 ++it;
@@ -685,6 +689,9 @@ struct Dht::Search
                 n->acked.erase(ackIt);
             }
         }
+        // Finish outstanding puts only after detaching their announcement and requests.
+        for (auto& cb : pending)
+            cb(false, {});
         return canceled;
     }
 
