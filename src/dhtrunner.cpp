@@ -16,6 +16,8 @@
 #endif
 
 #include <fstream>
+#include <optional>
+#include <utility>
 
 namespace dht {
 
@@ -77,13 +79,14 @@ void
 DhtRunner::run(const Config& config, Context&& context)
 {
     std::lock_guard lck(dht_mtx);
-    auto expected = State::Idle;
-    if (not running.compare_exchange_strong(expected, State::Running)) {
+    if (running != State::Idle) {
         if (context.logger)
             context.logger->w("[runner %p] Node is already running. Call join() first before calling run() again.",
                               fmt::ptr(this));
         return;
     }
+    // Publish Running only when initialization can no longer fail. A concurrent
+    // submission must never be left queued after a failed run().
 
     try {
         auto local4 = config.bind4;
@@ -190,59 +193,37 @@ DhtRunner::run(const Config& config, Context&& context)
                                                std::move(context.identityAnnouncedCb),
                                                context.logger);
         } else {
-            enableProxy(true);
+            enableProxy_(true);
         }
-    } catch (const std::exception& e) {
+
+        statusCbs.clear();
+        if (context.statusChangedCallback)
+            statusCbs.emplace_back(std::move(context.statusChangedCallback));
+        if (context.certificateStore)
+            dht_->setLocalCertificateStore(std::move(context.certificateStore));
+        if (context.publicAddressChangedCb)
+            dht_->setOnPublicAddressChanged(std::move(context.publicAddressChangedCb));
+        if (config.threaded)
+            startThread(config, context);
+    } catch (...) {
+#ifdef OPENDHT_PEER_DISCOVERY
+        if (peerDiscovery_)
+            peerDiscovery_->stop();
+#endif
+        peerDiscovery_.reset();
+        statusCbs.clear();
+        dht_.reset();
         config_ = {};
         identityAnnouncedCb_ = {};
-        dht_.reset();
-        running = State::Idle;
+        use_proxy = false;
         throw;
     }
+    running = State::Running;
+}
 
-    statusCbs.clear();
-    if (context.statusChangedCallback)
-        statusCbs.emplace_back(std::move(context.statusChangedCallback));
-    if (context.certificateStore) {
-        dht_->setLocalCertificateStore(std::move(context.certificateStore));
-    }
-    if (context.publicAddressChangedCb) {
-        dht_->setOnPublicAddressChanged(std::move(context.publicAddressChangedCb));
-    }
-
-    if (not config.threaded)
-        return;
-    dht_thread = std::thread([this]() {
-        while (running != State::Idle) {
-            std::unique_lock lk(dht_mtx);
-            time_point wakeup = loop_();
-
-            auto hasJobToDo = [this]() {
-                if (running == State::Idle)
-                    return true;
-                {
-                    std::lock_guard lck(sock_mtx);
-                    if (not rcv.empty())
-                        return true;
-                }
-                {
-                    std::lock_guard lck(storage_mtx);
-                    if (not pending_ops_prio.empty())
-                        return true;
-                    auto s = getStatus();
-                    if (not pending_ops.empty()
-                        and (s == NodeStatus::Connected or s == NodeStatus::Disconnected or running == State::Stopping))
-                        return true;
-                }
-                return false;
-            };
-            if (wakeup == time_point::max())
-                cv.wait(lk, hasJobToDo);
-            else
-                cv.wait_until(lk, wakeup, hasJobToDo);
-        }
-    });
-
+void
+DhtRunner::startThread(const Config& config, [[maybe_unused]] Context& context)
+{
     if (config.proxy_server.empty()) {
         if (config.peer_discovery or config.peer_publish) {
 #ifdef OPENDHT_PEER_DISCOVERY
@@ -296,6 +277,39 @@ DhtRunner::run(const Config& config, Context&& context)
         }
 #endif
     }
+
+    dht_thread = std::thread([this]() {
+        for (;;) {
+            std::unique_lock lk(dht_mtx);
+            if (not isRunning())
+                return;
+            time_point wakeup = loop_();
+
+            auto hasJobToDo = [this]() {
+                if (not isRunning())
+                    return true;
+                {
+                    std::lock_guard lck(sock_mtx);
+                    if (not rcv.empty())
+                        return true;
+                }
+                {
+                    std::lock_guard lck(storage_mtx);
+                    if (not pending_ops_prio.empty())
+                        return true;
+                    auto s = getStatus();
+                    if (not pending_ops.empty()
+                        and (s == NodeStatus::Connected or s == NodeStatus::Disconnected or running == State::Stopping))
+                        return true;
+                }
+                return false;
+            };
+            if (wakeup == time_point::max())
+                cv.wait(lk, hasJobToDo);
+            else
+                cv.wait_until(lk, wakeup, hasJobToDo);
+        }
+    });
 }
 
 void
@@ -313,47 +327,53 @@ DhtRunner::shutdown(ShutdownCallback cb, bool stop)
         }
         return;
     }
-    if (logger_)
-        logger_->debug("[runner {:p}] state changed to Stopping, {:d} ongoing ops", fmt::ptr(this), ongoing_ops.load());
-    ongoing_ops++;
     shutdownCallbacks_.emplace_back(std::move(cb));
-    pending_ops.emplace([=](SecureDht&) mutable {
-        auto onShutdown = [this] {
-            opEnded();
-        };
-        if (dht_)
-            dht_->shutdown(onShutdown, stop);
-        else
-            opEnded();
-    });
+    pending_ops.emplace([this, stop](SecureDht& dht) { dht.shutdown([this] { opEnded(); }, stop); });
+    ongoing_ops++;
     cv.notify_all();
 }
 
 void
 DhtRunner::opEnded()
 {
+    // join() resets accounting before reporting abandonment to callers.
+    if (running == State::Joining)
+        return;
     if (--ongoing_ops == 0)
         checkShutdown();
 }
 
-DoneCallback
-DhtRunner::bindOpDoneCallback(DoneCallback&& cb)
+void
+DhtRunner::queueOperation(DoneCallback cb, std::function<void(SecureDht&, const DoneCallback&)> start, bool priority)
 {
-    return [this, cb = std::move(cb)](bool ok, const std::vector<std::shared_ptr<Node>>& nodes) {
+    std::unique_lock lock(storage_mtx);
+    if (running != State::Running) {
+        lock.unlock();
         if (cb)
-            cb(ok, nodes);
-        opEnded();
-    };
-}
+            cb(false, {});
+        return;
+    }
 
-DoneCallbackSimple
-DhtRunner::bindOpDoneCallback(DoneCallbackSimple&& cb)
-{
-    return [this, cb = std::move(cb)](bool ok) {
-        if (cb)
-            cb(ok);
+    // Share the completion with the queue until dispatch. After dispatch the
+    // backend owns it.
+    auto callback = std::make_shared<std::optional<DoneCallback>>(std::in_place);
+    callback->value().swap(cb);
+    DoneCallback done = [this, callback](bool ok, const std::vector<Sp<Node>>& nodes) {
+        if (not *callback)
+            return;
+        {
+            DoneCallback user;
+            user.swap(**callback);
+            callback->reset();
+            if (user)
+                user(ok, nodes);
+        }
         opEnded();
     };
+    auto& queue = priority ? pending_ops_prio : pending_ops;
+    queue.emplace([start = std::move(start), done](SecureDht& dht) { start(dht, done); }, done);
+    ongoing_ops++;
+    cv.notify_all();
 }
 
 bool
@@ -375,10 +395,17 @@ DhtRunner::checkShutdown()
 void
 DhtRunner::join()
 {
+    decltype(pending_ops) ops, priorityOps;
+    decltype(shutdownCallbacks_) shutdownCallbacks;
     {
-        std::lock_guard lck(dht_mtx);
-        if (running.exchange(State::Idle) == State::Idle)
+        std::unique_lock lck(dht_mtx);
+        if (running == State::Joining) {
+            cv.wait(lck, [this] { return running != State::Joining; });
             return;
+        }
+        if (running == State::Idle && not dht_)
+            return;
+        running = State::Joining;
         cv.notify_all();
 #ifdef OPENDHT_PEER_DISCOVERY
         if (peerDiscovery_)
@@ -388,7 +415,7 @@ DhtRunner::join()
             if (auto sock = dht_->getSocket())
                 sock->stop();
         if (logger_)
-            logger_->debug("[runner {:p}] state changed to Idle", fmt::ptr(this));
+            logger_->debug("[runner {:p}] joining", fmt::ptr(this));
     }
 
     if (dht_thread.joinable())
@@ -399,18 +426,42 @@ DhtRunner::join()
         if (ongoing_ops and logger_) {
             logger_->warn("[runner {:p}] stopping with {:d} remaining ops", fmt::ptr(this), ongoing_ops.load());
         }
-        pending_ops = decltype(pending_ops)();
-        pending_ops_prio = decltype(pending_ops_prio)();
+        pending_ops.swap(ops);
+        pending_ops_prio.swap(priorityOps);
         ongoing_ops = 0;
-        shutdownCallbacks_.clear();
+        shutdownCallbacks_.swap(shutdownCallbacks);
     }
+    std::unique_ptr<SecureDht> dht;
     {
         std::lock_guard lck(dht_mtx);
-        resetDht();
+        peerDiscovery_.reset();
+        dht = std::move(dht_);
         statusCbs.clear();
         status4 = NodeStatus::Disconnected;
         status6 = NodeStatus::Disconnected;
     }
+    if (dht)
+        dht->stop();
+    dht.reset();
+    for (auto* queue : {&ops, &priorityOps}) {
+        while (not queue->empty()) {
+            DoneCallback abandon = std::move(queue->front().abandon);
+            queue->pop();
+            if (abandon)
+                abandon(false, {});
+        }
+    }
+    shutdownCallbacks.clear();
+    {
+        std::lock_guard lck(sock_mtx);
+        rcv.clear();
+        rcv_free.clear();
+    }
+    {
+        std::lock_guard lck(dht_mtx);
+        running = State::Idle;
+    }
+    cv.notify_all();
 }
 
 SockAddr
@@ -704,7 +755,7 @@ DhtRunner::setLocalCertificateStore(CertificateStoreQuery&& query_method)
 time_point
 DhtRunner::loop_()
 {
-    if (not dht_)
+    if (not dht_ || running == State::Joining)
         return {};
 
     decltype(pending_ops) ops {};
@@ -717,7 +768,7 @@ DhtRunner::loop_()
                   : std::move(pending_ops_prio);
     }
     while (not ops.empty()) {
-        ops.front()(*dht_);
+        ops.front().start(*dht_);
         ops.pop();
     }
 
@@ -784,18 +835,11 @@ DhtRunner::loop_()
 void
 DhtRunner::get(InfoHash hash, GetCallback vcb, DoneCallback dcb, Value::Filter f, Where w)
 {
-    std::unique_lock lck(storage_mtx);
-    if (running != State::Running) {
-        lck.unlock();
-        if (dcb)
-            dcb(false, {});
-        return;
-    }
-    ongoing_ops++;
-    pending_ops.emplace([=](SecureDht& dht) mutable {
-        dht.get(hash, std::move(vcb), bindOpDoneCallback(std::move(dcb)), std::move(f), std::move(w));
-    });
-    cv.notify_all();
+    queueOperation(std::move(dcb),
+                   [hash, vcb = std::move(vcb), f = std::move(f), w = std::move(w)](SecureDht& dht,
+                                                                                    const DoneCallback& done) mutable {
+                       dht.get(hash, std::move(vcb), done, std::move(f), std::move(w));
+                   });
 }
 
 void
@@ -806,18 +850,10 @@ DhtRunner::get(const std::string& key, GetCallback vcb, DoneCallbackSimple dcb, 
 void
 DhtRunner::query(const InfoHash& hash, QueryCallback cb, DoneCallback done_cb, Query q)
 {
-    std::unique_lock lck(storage_mtx);
-    if (running != State::Running) {
-        lck.unlock();
-        if (done_cb)
-            done_cb(false, {});
-        return;
-    }
-    ongoing_ops++;
-    pending_ops.emplace([=](SecureDht& dht) mutable {
-        dht.query(hash, std::move(cb), bindOpDoneCallback(std::move(done_cb)), std::move(q));
-    });
-    cv.notify_all();
+    queueOperation(std::move(done_cb),
+                   [hash, cb = std::move(cb), q = std::move(q)](SecureDht& dht, const DoneCallback& done) mutable {
+                       dht.query(hash, std::move(cb), done, std::move(q));
+                   });
 }
 
 std::future<size_t>
@@ -874,35 +910,16 @@ DhtRunner::cancelListen(InfoHash h, std::shared_future<size_t> ftoken)
 void
 DhtRunner::put(InfoHash hash, Value&& value, DoneCallback cb, time_point created, bool permanent)
 {
-    std::unique_lock lck(storage_mtx);
-    if (running != State::Running) {
-        lck.unlock();
-        if (cb)
-            cb(false, {});
-        return;
-    }
-    ongoing_ops++;
-    pending_ops.emplace([=, cb = std::move(cb), sv = std::make_shared<Value>(std::move(value))](SecureDht& dht) mutable {
-        dht.put(hash, sv, bindOpDoneCallback(std::move(cb)), created, permanent);
-    });
-    cv.notify_all();
+    put(hash, std::make_shared<Value>(std::move(value)), std::move(cb), created, permanent);
 }
 
 void
 DhtRunner::put(InfoHash hash, std::shared_ptr<Value> value, DoneCallback cb, time_point created, bool permanent)
 {
-    std::unique_lock lck(storage_mtx);
-    if (running != State::Running) {
-        lck.unlock();
-        if (cb)
-            cb(false, {});
-        return;
-    }
-    ongoing_ops++;
-    pending_ops.emplace([=, value = std::move(value), cb = std::move(cb)](SecureDht& dht) mutable {
-        dht.put(hash, value, bindOpDoneCallback(std::move(cb)), created, permanent);
-    });
-    cv.notify_all();
+    queueOperation(std::move(cb),
+                   [hash, value = std::move(value), created, permanent](SecureDht& dht, const DoneCallback& done) {
+                       dht.put(hash, value, done, created, permanent);
+                   });
 }
 
 void
@@ -915,6 +932,8 @@ void
 DhtRunner::cancelPut(const InfoHash& h, Value::Id id)
 {
     std::lock_guard lck(storage_mtx);
+    if (running == State::Joining)
+        return;
     pending_ops.emplace([=](SecureDht& dht) { dht.cancelPut(h, id); });
     cv.notify_all();
 }
@@ -923,6 +942,8 @@ void
 DhtRunner::cancelPut(const InfoHash& h, const std::shared_ptr<Value>& value)
 {
     std::lock_guard lck(storage_mtx);
+    if (running == State::Joining)
+        return;
     pending_ops.emplace([=](SecureDht& dht) { dht.cancelPut(h, value->id); });
     cv.notify_all();
 }
@@ -930,18 +951,9 @@ DhtRunner::cancelPut(const InfoHash& h, const std::shared_ptr<Value>& value)
 void
 DhtRunner::putSigned(InfoHash hash, std::shared_ptr<Value> value, DoneCallback cb, bool permanent)
 {
-    std::unique_lock lck(storage_mtx);
-    if (running != State::Running) {
-        lck.unlock();
-        if (cb)
-            cb(false, {});
-        return;
-    }
-    ongoing_ops++;
-    pending_ops.emplace([=, cb = std::move(cb), value = std::move(value)](SecureDht& dht) mutable {
-        dht.putSigned(hash, value, bindOpDoneCallback(std::move(cb)), permanent);
+    queueOperation(std::move(cb), [hash, value = std::move(value), permanent](SecureDht& dht, const DoneCallback& done) {
+        dht.putSigned(hash, value, done, permanent);
     });
-    cv.notify_all();
 }
 
 void
@@ -959,18 +971,10 @@ DhtRunner::putSigned(const std::string& key, Value&& value, DoneCallbackSimple c
 void
 DhtRunner::putEncrypted(InfoHash hash, const PkId& to, std::shared_ptr<Value> value, DoneCallback cb, bool permanent)
 {
-    std::unique_lock lck(storage_mtx);
-    if (running != State::Running) {
-        lck.unlock();
-        if (cb)
-            cb(false, {});
-        return;
-    }
-    ongoing_ops++;
-    pending_ops.emplace([=, cb = std::move(cb), value = std::move(value)](SecureDht& dht) mutable {
-        dht.putEncrypted(hash, to, value, bindOpDoneCallback(std::move(cb)), permanent);
-    });
-    cv.notify_all();
+    queueOperation(std::move(cb),
+                   [hash, to, value = std::move(value), permanent](SecureDht& dht, const DoneCallback& done) {
+                       dht.putEncrypted(hash, to, value, done, permanent);
+                   });
 }
 
 void
@@ -980,18 +984,15 @@ DhtRunner::putEncrypted(InfoHash hash,
                         DoneCallback cb,
                         bool permanent)
 {
-    std::unique_lock lck(storage_mtx);
-    if (running != State::Running) {
-        lck.unlock();
+    if (!to) {
         if (cb)
             cb(false, {});
         return;
     }
-    ongoing_ops++;
-    pending_ops.emplace([=, cb = std::move(cb), value = std::move(value)](SecureDht& dht) mutable {
-        dht.putEncrypted(hash, *to, value, bindOpDoneCallback(std::move(cb)), permanent);
-    });
-    cv.notify_all();
+    queueOperation(std::move(cb),
+                   [hash, to, value = std::move(value), permanent](SecureDht& dht, const DoneCallback& done) {
+                       dht.putEncrypted(hash, *to, value, done, permanent);
+                   });
 }
 
 void
@@ -1030,45 +1031,37 @@ DhtRunner::clearBootstrap()
 void
 DhtRunner::bootstrap(std::vector<SockAddr> nodes, DoneCallbackSimple cb)
 {
-    if (running != State::Running) {
-        cb(false);
+    if (nodes.empty()) {
+        if (cb)
+            cb(false);
         return;
     }
-    std::lock_guard lck(storage_mtx);
-    ongoing_ops++;
-    pending_ops_prio.emplace([cb = bindOpDoneCallback(std::move(cb)), nodes = std::move(nodes)](SecureDht& dht) mutable {
-        auto rem = cb ? std::make_shared<std::pair<size_t, bool>>(nodes.size(), false) : nullptr;
-        for (auto& node : nodes) {
-            if (node.getPort() == 0)
-                node.setPort(net::DHT_DEFAULT_PORT);
-            dht.pingNode(std::move(node), [rem, cb](bool ok) {
-                auto& r = *rem;
-                r.first--;
-                r.second |= ok;
-                if (r.first == 0) {
-                    cb(r.second);
-                }
-            });
-        }
-    });
-    cv.notify_all();
+    queueOperation(
+        bindDoneCb(std::move(cb)),
+        [nodes = std::move(nodes)](SecureDht& dht, const DoneCallback& done) mutable {
+            auto result = std::make_shared<std::pair<size_t, bool>>(nodes.size(), false);
+            for (auto& node : nodes) {
+                if (node.getPort() == 0)
+                    node.setPort(net::DHT_DEFAULT_PORT);
+                dht.pingNode(std::move(node), [result, done](bool ok) {
+                    result->second |= ok;
+                    if (--result->first == 0)
+                        done(result->second, {});
+                });
+            }
+        },
+        true);
 }
 
 void
 DhtRunner::bootstrap(SockAddr addr, DoneCallbackSimple cb)
 {
-    std::unique_lock lck(storage_mtx);
-    if (running != State::Running) {
-        lck.unlock();
-        if (cb)
-            cb(false);
-        return;
-    }
-    ongoing_ops++;
-    pending_ops_prio.emplace([addr = std::move(addr), cb = bindOpDoneCallback(std::move(cb))](SecureDht& dht) mutable {
-        dht.pingNode(std::move(addr), std::move(cb));
-    });
-    cv.notify_all();
+    queueOperation(
+        bindDoneCb(std::move(cb)),
+        [addr = std::move(addr)](SecureDht& dht, const DoneCallback& done) mutable {
+            dht.pingNode(std::move(addr), [done](bool ok) { done(ok, {}); });
+        },
+        true);
 }
 
 void
@@ -1127,22 +1120,15 @@ DhtRunner::findCertificate(PkId hash, std::function<void(const std::shared_ptr<c
 }
 
 void
-DhtRunner::resetDht()
-{
-    peerDiscovery_.reset();
-    dht_.reset();
-}
-
-void
 DhtRunner::setProxyServer(const std::string& proxy, const std::string& pushNodeId)
 {
 #ifdef OPENDHT_PROXY_CLIENT
     std::lock_guard lck(dht_mtx);
-    if (config_.proxy_server == proxy and config_.push_node_id == pushNodeId)
+    if (running == State::Joining || (config_.proxy_server == proxy && config_.push_node_id == pushNodeId))
         return;
     config_.proxy_server = proxy;
     config_.push_node_id = pushNodeId;
-    enableProxy(use_proxy and not config_.proxy_server.empty());
+    enableProxy_(use_proxy and not config_.proxy_server.empty());
 #else
     if (not proxy.empty())
         throw std::runtime_error("DHT proxy requested but OpenDHT built without proxy support.");
@@ -1153,10 +1139,16 @@ DhtRunner::setProxyServer(const std::string& proxy, const std::string& pushNodeI
 void
 DhtRunner::enableProxy(bool proxify)
 {
+    std::lock_guard lck(dht_mtx);
+    enableProxy_(proxify);
+}
+
+void
+DhtRunner::enableProxy_(bool proxify)
+{
 #ifdef OPENDHT_PROXY_CLIENT
-    if (dht_) {
-        dht_->shutdown({});
-    }
+    if (running == State::Joining)
+        return;
     if (proxify) {
         // Init the proxy client
         auto dht_via_proxy = std::make_unique<DhtProxyClient>(
@@ -1176,7 +1168,15 @@ DhtRunner::enableProxy(bool proxify)
             config_.push_topic,
             config_.push_platform,
             logger_);
-        dht_ = std::make_unique<SecureDht>(std::move(dht_via_proxy), config_.dht_config, identityAnnouncedCb_, logger_);
+        auto replacement = std::make_unique<SecureDht>(std::move(dht_via_proxy),
+                                                       config_.dht_config,
+                                                       identityAnnouncedCb_,
+                                                       logger_);
+        if (dht_)
+            dht_->shutdown({}, true);
+        dht_ = std::move(replacement);
+    } else if (dht_) {
+        dht_->shutdown({}, not dht_->getSocket());
     }
     use_proxy = proxify;
 #else
@@ -1242,7 +1242,7 @@ DhtRunner::pushNotificationReceived([[maybe_unused]] const std::map<std::string,
     auto ret_token = std::make_shared<std::promise<PushNotificationResult>>();
     auto future = ret_token->get_future();
     std::lock_guard lck(storage_mtx);
-    if (running == State::Idle) {
+    if (running == State::Idle || running == State::Joining) {
         ret_token->set_value(PushNotificationResult::IgnoredStopped);
         return future;
     }

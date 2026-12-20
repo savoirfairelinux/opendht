@@ -18,6 +18,7 @@
 #include <future>
 #include <exception>
 #include <queue>
+#include <functional>
 #include <chrono>
 
 namespace dht {
@@ -32,6 +33,11 @@ struct SecureDhtConfig;
  * The class will open sockets on the provided port and will
  * either wait for (expectedly frequent) calls to ::loop() or start an internal
  * thread that will update the DHT when appropriate.
+ *
+ * The done callback for get, query, put (including signed and encrypted puts),
+ * or bootstrap with a socket address is called once per operation. Rejected
+ * operations report failure; an initial put's completion does not repeat on
+ * refresh of a permanent put.
  */
 class OPENDHT_PUBLIC DhtRunner
 {
@@ -418,7 +424,11 @@ public:
 
     void importValues(const std::vector<ValuesExport>& values);
 
-    bool isRunning() const { return running != State::Idle; }
+    bool isRunning() const
+    {
+        auto state = running.load();
+        return state == State::Running || state == State::Stopping;
+    }
 
     NodeStats getNodesStats(sa_family_t af) const;
     unsigned getNodesStats(sa_family_t af,
@@ -497,6 +507,9 @@ public:
     /**
      * Stop the node and wait for all threads to terminate.
      * The node is reset to its default state. The DHT can then be run again with @run().
+     * Pending get, query, put, and bootstrap done callbacks report failure on
+     * the joining thread before this method returns. Underlying operations may
+     * already have reached a peer. The destructor also calls join().
      * No DHT callbacks will run after this method returns.
      * Calling this method is optional. It allows to ensure the destructor won't block.
      * This method is unable to be called from a DHT callback.
@@ -541,16 +554,29 @@ public:
     void forwardAllMessages(bool forward);
 
 private:
-    enum class State { Idle, Running, Stopping };
+    enum class State { Idle, Running, Stopping, Joining };
 
+    void startThread(const Config& config, Context& context);
     time_point loop_();
 
     NodeStatus getStatus() const { return std::max(status4, status6); }
 
     bool checkShutdown();
     void opEnded();
-    DoneCallback bindOpDoneCallback(DoneCallback&& cb);
-    DoneCallbackSimple bindOpDoneCallback(DoneCallbackSimple&& cb);
+
+    struct PendingOperation
+    {
+        explicit PendingOperation(std::function<void(SecureDht&)> work, DoneCallback onAbandon = {})
+            : start(std::move(work))
+            , abandon(std::move(onAbandon))
+        {}
+
+        std::function<void(SecureDht&)> start;
+        DoneCallback abandon;
+    };
+    void queueOperation(DoneCallback cb,
+                        std::function<void(SecureDht&, const DoneCallback&)> start,
+                        bool priority = false);
 
     /** DHT instance */
     std::unique_ptr<SecureDht> dht_;
@@ -562,10 +588,7 @@ private:
     Config config_;
     IdentityAnnouncedCb identityAnnouncedCb_;
 
-    /**
-     * reset dht clients
-     */
-    void resetDht();
+    void enableProxy_(bool proxify);
 
     mutable std::mutex dht_mtx;
     std::thread dht_thread {};
@@ -574,8 +597,8 @@ private:
     net::PacketList rcv {};
     decltype(rcv) rcv_free {};
 
-    std::queue<std::function<void(SecureDht&)>> pending_ops_prio {};
-    std::queue<std::function<void(SecureDht&)>> pending_ops {};
+    std::queue<PendingOperation> pending_ops_prio {};
+    std::queue<PendingOperation> pending_ops {};
     std::mutex storage_mtx;
 
     std::atomic<State> running {State::Idle};
