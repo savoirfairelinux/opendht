@@ -40,7 +40,7 @@ struct DhtProxyClient::Listener
 #endif
 };
 
-struct PermanentPut
+struct DhtProxyClient::PermanentPut
 {
     PermanentPut(const Sp<Value>& v, std::unique_ptr<asio::system_timer>&& j, const Sp<std::atomic_bool>& o)
         : value(v)
@@ -59,7 +59,8 @@ struct DhtProxyClient::ProxySearch
     std::unique_ptr<asio::steady_timer> opExpirationTimer;
     std::map<size_t, Listener> listeners {};
     std::map<Value::Id, PermanentPut> puts {};
-    std::set<Sp<Value>> pendingPuts {};
+    // An id-less PUT must wait for the assigned id before refreshing its push destination.
+    std::map<Sp<Value>, bool> pendingPuts {};
 };
 
 struct LineSplit
@@ -420,8 +421,9 @@ DhtProxyClient::put(const InfoHash& key, Sp<Value> val, DoneCallback cb, time_po
         logger_->debug("[proxy:client] [put] [search {}]", key.to_view());
 
     std::shared_ptr<std::atomic_bool> ok;
+    std::unique_lock lock(searchLock_, std::defer_lock);
     if (permanent) {
-        std::lock_guard lock(searchLock_);
+        lock.lock();
         ok = std::make_shared<std::atomic_bool>(true);
         auto& search = searches_[key];
         if (val->id) {
@@ -435,7 +437,7 @@ DhtProxyClient::put(const InfoHash& key, Sp<Value> val, DoneCallback cb, time_po
                                 std::forward_as_tuple(id),
                                 std::forward_as_tuple(val, std::move(refreshPutTimer), ok));
         } else {
-            search.pendingPuts.emplace(val);
+            search.pendingPuts.emplace(val, false);
         }
     }
     doPut(
@@ -470,13 +472,20 @@ DhtProxyClient::handleRefreshPut(const asio::error_code& ec, InfoHash key, Value
     auto search = searches_.find(key);
     if (search != searches_.end()) {
         auto p = search->second.puts.find(id);
-        if (p != search->second.puts.end()) {
-            doPut(key, p->second.value, [ok = p->second.ok](bool result) { *ok = result; }, time_point::max(), true);
-            p->second.refreshPutTimer->expires_after(proxy::OP_TIMEOUT - proxy::OP_MARGIN);
-            p->second.refreshPutTimer->async_wait(
-                std::bind(&DhtProxyClient::handleRefreshPut, this, std::placeholders::_1, key, id));
-        }
+        if (p != search->second.puts.end())
+            refreshPut(key, p->second);
     }
+}
+
+void
+DhtProxyClient::refreshPut(const InfoHash& key, PermanentPut& put)
+{
+    doPut(key, put.value, [ok = put.ok](bool result) { *ok = result; }, time_point::max(), true);
+    if (!put.refreshPutTimer)
+        put.refreshPutTimer = std::make_unique<asio::system_timer>(httpContext_);
+    put.refreshPutTimer->expires_after(proxy::OP_TIMEOUT - proxy::OP_MARGIN);
+    put.refreshPutTimer->async_wait(
+        std::bind(&DhtProxyClient::handleRefreshPut, this, std::placeholders::_1, key, put.value->id));
 }
 
 std::shared_ptr<http::Request>
@@ -547,9 +556,9 @@ DhtProxyClient::doPut(const InfoHash& key, Sp<Value> val, DoneCallbackSimple cb,
                                                                                                 - proxy::OP_MARGIN);
                                 refreshPutTimer->async_wait(
                                     std::bind(&DhtProxyClient::handleRefreshPut, this, std::placeholders::_1, key, id));
-                                search.puts.emplace(std::piecewise_construct,
-                                                    std::forward_as_tuple(id),
-                                                    std::forward_as_tuple(val, std::move(refreshPutTimer), sok));
+                                auto [put, inserted] = search.puts.try_emplace(id, val, std::move(refreshPutTimer), sok);
+                                if (inserted && it->second)
+                                    refreshPut(key, put->second);
                                 search.pendingPuts.erase(it);
                             }
                         }
@@ -1196,19 +1205,11 @@ DhtProxyClient::restartListeners(const asio::error_code& ec)
     std::lock_guard lock(searchLock_);
     for (auto& search : searches_) {
         const auto& key = search.first;
-        for (auto& put : search.second.puts) {
-            doPut(key, put.second.value, [ok = put.second.ok](bool result) { *ok = result; }, time_point::max(), true);
-            if (!put.second.refreshPutTimer) {
-                put.second.refreshPutTimer = std::make_unique<asio::system_timer>(httpContext_);
-            }
-            put.second.refreshPutTimer->expires_at(std::chrono::system_clock::now() + proxy::OP_TIMEOUT
-                                                   - proxy::OP_MARGIN);
-            put.second.refreshPutTimer->async_wait(
-                std::bind(&DhtProxyClient::handleRefreshPut, this, std::placeholders::_1, key, put.first));
-        }
+        for (auto& put : search.second.puts)
+            refreshPut(key, put.second);
         // Restart failed pending puts
         for (auto& pput : search.second.pendingPuts) {
-            doPut(key, pput, {}, time_point::max(), true);
+            doPut(key, pput.first, {}, time_point::max(), true);
         }
     }
     if (not deviceKey_.empty()) {
@@ -1441,18 +1442,21 @@ void
 DhtProxyClient::setPushNotificationToken([[maybe_unused]] const std::string& token)
 {
 #ifdef OPENDHT_PUSH_NOTIFICATIONS
-    {
-        std::unique_lock l(lockCurrentProxyInfos_);
-        if (deviceKey_ == token)
-            return;
-        deviceKey_ = token;
-        if (!(statusIpv4_ == NodeStatus::Connected || statusIpv6_ == NodeStatus::Connected))
-            return;
-    }
-    if (logger_)
-        logger_->debug("[proxy:client] [push] token changed, resubscribing");
+    // The caller sets platform and topic before the token. Publish a single coherent route.
     std::lock_guard lock(searchLock_);
+    if (deviceKey_ == token && !pushMetadataChanged_)
+        return;
+    deviceKey_ = token;
+    pushMetadataChanged_ = false;
+    if (getStatus() != NodeStatus::Connected)
+        return;
+    if (logger_)
+        logger_->debug("[proxy:client] [push] refreshing push destinations");
     for (auto& search : searches_) {
+        for (auto& put : search.second.puts)
+            refreshPut(search.first, put.second);
+        for (auto& pending : search.second.pendingPuts)
+            pending.second = true;
         for (auto& listener : search.second.listeners) {
             resubscribe(search.first, listener.first, listener.second);
         }
