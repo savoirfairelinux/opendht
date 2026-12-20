@@ -5,7 +5,6 @@
 
 #include <opendht.h>
 #include <opendht/log.h>
-#include <atomic>
 
 using ValueSp = std::shared_ptr<dht::Value>;
 using PrivkeySp = std::shared_ptr<dht::crypto::PrivateKey>;
@@ -16,23 +15,6 @@ static_assert(sizeof(dht_infohash) == sizeof(dht::InfoHash));
 static_assert(alignof(dht_infohash) == alignof(dht::InfoHash));
 static_assert(sizeof(dht_pkid) == sizeof(dht::PkId));
 static_assert(alignof(dht_pkid) == alignof(dht::PkId));
-
-struct CompletionGuard
-{
-    CompletionGuard(dht_done_cb callback, void* data)
-        : callback(callback)
-        , data(data)
-    {}
-    ~CompletionGuard() { finish(false); }
-    void finish(bool ok)
-    {
-        if (!finished.exchange(true) && callback)
-            callback(ok, data);
-    }
-    dht_done_cb callback;
-    void* data;
-    std::atomic_bool finished {false};
-};
 
 #ifdef __cplusplus
 extern "C" {
@@ -783,11 +765,11 @@ void
 dht_runner_ping(dht_runner* r, struct sockaddr* addr, socklen_t addr_len, dht_done_cb done_cb, void* cb_user_data)
 {
     auto runner = reinterpret_cast<dht::DhtRunner*>(r);
-    auto guard = std::make_shared<CompletionGuard>(done_cb, cb_user_data);
     try {
-        runner->bootstrap(dht::SockAddr(addr, addr_len), [guard](bool ok) { guard->finish(ok); });
+        runner->bootstrap(dht::SockAddr(addr, addr_len), dht::bindDoneCbSimple(done_cb, cb_user_data));
     } catch (...) {
-        guard->finish(false);
+        if (done_cb)
+            done_cb(false, cb_user_data);
     }
 }
 
@@ -813,18 +795,18 @@ dht_runner_get_filtered(
 {
     auto runner = reinterpret_cast<dht::DhtRunner*>(r);
     auto hash = reinterpret_cast<const dht::InfoHash*>(h);
-    auto guard = std::make_shared<CompletionGuard>(done_cb, cb_user_data);
     try {
         runner->get(
             *hash,
-            [cb, cb_user_data, guard](std::shared_ptr<dht::Value> value) {
+            [cb, cb_user_data](std::shared_ptr<dht::Value> value) {
                 return cb ? cb(reinterpret_cast<const dht_value*>(&value), cb_user_data) : true;
             },
-            [guard](bool ok) { guard->finish(ok); },
+            dht::bindDoneCbSimple(done_cb, cb_user_data),
             {},
             where ? dht::Where(where) : dht::Where {});
     } catch (...) {
-        guard->finish(false);
+        if (done_cb)
+            done_cb(false, cb_user_data);
     }
 }
 
@@ -901,11 +883,10 @@ void
 dht_runner_query(
     dht_runner* r, const dht_infohash* h, const char* query, dht_query_cb cb, dht_done_cb done_cb, void* user_data)
 {
-    auto guard = std::make_shared<CompletionGuard>(done_cb, user_data);
     try {
         reinterpret_cast<dht::DhtRunner*>(r)->query(
             *reinterpret_cast<const dht::InfoHash*>(h),
-            [guard, cb, user_data](const std::vector<std::shared_ptr<dht::FieldValueIndex>>& results) {
+            [cb, user_data](const std::vector<std::shared_ptr<dht::FieldValueIndex>>& results) {
                 for (const auto& index : results) {
                     dht_query_result result {};
                     dht::Blob user_type;
@@ -941,10 +922,11 @@ dht_runner_query(
                 }
                 return true;
             },
-            [guard](bool ok) { guard->finish(ok); },
+            dht::bindDoneCbSimple(done_cb, user_data),
             dht::Query(query ? query : ""));
     } catch (...) {
-        guard->finish(false);
+        if (done_cb)
+            done_cb(false, user_data);
     }
 }
 
@@ -971,11 +953,11 @@ dht_runner_put(
     auto runner = reinterpret_cast<dht::DhtRunner*>(r);
     auto hash = reinterpret_cast<const dht::InfoHash*>(h);
     auto value = reinterpret_cast<const ValueSp*>(v);
-    auto guard = std::make_shared<CompletionGuard>(done_cb, cb_user_data);
     try {
-        runner->put(*hash, *value, [guard](bool ok) { guard->finish(ok); }, dht::time_point::max(), permanent);
+        runner->put(*hash, *value, dht::bindDoneCbSimple(done_cb, cb_user_data), dht::time_point::max(), permanent);
     } catch (...) {
-        guard->finish(false);
+        if (done_cb)
+            done_cb(false, cb_user_data);
     }
 }
 
@@ -986,11 +968,11 @@ dht_runner_put_signed(
     auto runner = reinterpret_cast<dht::DhtRunner*>(r);
     auto hash = reinterpret_cast<const dht::InfoHash*>(h);
     auto value = reinterpret_cast<const ValueSp*>(v);
-    auto guard = std::make_shared<CompletionGuard>(done_cb, cb_user_data);
     try {
-        runner->putSigned(*hash, *value, [guard](bool ok) { guard->finish(ok); }, permanent);
+        runner->putSigned(*hash, *value, dht::bindDoneCbSimple(done_cb, cb_user_data), permanent);
     } catch (...) {
-        guard->finish(false);
+        if (done_cb)
+            done_cb(false, cb_user_data);
     }
 }
 
@@ -1007,11 +989,11 @@ dht_runner_put_encrypted(dht_runner* r,
     auto hash = reinterpret_cast<const dht::InfoHash*>(h);
     auto toHash = reinterpret_cast<const dht::PkId*>(to);
     auto value = reinterpret_cast<const ValueSp*>(v);
-    auto guard = std::make_shared<CompletionGuard>(done_cb, cb_user_data);
     try {
-        runner->putEncrypted(*hash, *toHash, *value, [guard](bool ok) { guard->finish(ok); }, permanent);
+        runner->putEncrypted(*hash, *toHash, *value, dht::bindDoneCbSimple(done_cb, cb_user_data), permanent);
     } catch (...) {
-        guard->finish(false);
+        if (done_cb)
+            done_cb(false, cb_user_data);
     }
 }
 
