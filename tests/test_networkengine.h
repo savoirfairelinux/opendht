@@ -32,6 +32,7 @@ class NetworkEngineTester : public CppUnit::TestFixture
     CPPUNIT_TEST(testFindNodeRequestReuse);
     CPPUNIT_TEST(testGetAndQueryReleaseCallbacksOnEarlyStop);
     CPPUNIT_TEST(testGetAndQueryKeepCallbacksUntilBothSearchesFinish);
+    CPPUNIT_TEST(testShutdownCompletesPendingOperations);
 #endif
     CPPUNIT_TEST_SUITE_END();
 
@@ -61,6 +62,7 @@ public:
     void testFindNodeRequestReuse();
     void testGetAndQueryReleaseCallbacksOnEarlyStop();
     void testGetAndQueryKeepCallbacksUntilBothSearchesFinish();
+    void testShutdownCompletesPendingOperations();
 #endif
 };
 

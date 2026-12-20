@@ -889,6 +889,37 @@ NetworkEngineTester::testGetAndQueryKeepCallbacksUntilBothSearchesFinish()
 }
 
 void
+NetworkEngineTester::testShutdownCompletesPendingOperations()
+{
+    std::vector<bool> results;
+    bool stopped = false;
+    auto capture = std::make_shared<int>();
+    std::weak_ptr<int> lifetime = capture;
+    Dht node(std::make_unique<TestDatagramSocket>(true), Config {});
+    auto key = InfoHash::get("native-shutdown");
+    auto done = [&](bool ok) {
+        results.push_back(ok);
+    };
+
+    node.get(key, GetCallback {[capture = std::move(capture)](const auto&) { return true; }}, done);
+    node.query(key, [](const auto&) { return true; }, done, Query {Select {}.field(Value::Field::Id)});
+    node.put(key, Value {"pending"}, done, time_point::max(), true);
+    node.pingNode(makeIPv4("127.0.0.2", 5005), done);
+    CPPUNIT_ASSERT(results.empty());
+
+    node.shutdown(
+        [&] {
+            stopped = true;
+            CPPUNIT_ASSERT(results == std::vector<bool>(4, false));
+            CPPUNIT_ASSERT(lifetime.expired());
+        },
+        true);
+    CPPUNIT_ASSERT(stopped);
+    node.shutdown({}, true);
+    CPPUNIT_ASSERT(results == std::vector<bool>(4, false));
+}
+
+void
 NetworkEngineTester::testGetRequestReuse()
 {
     struct ReuseCase

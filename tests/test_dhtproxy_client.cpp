@@ -90,4 +90,74 @@ DhtProxyClientTester::testSetPushNotificationTokenResubscribesWithNewToken()
 #endif
 }
 
+void
+DhtProxyClientTester::testShutdownCompletesPendingRequests()
+{
+    asio::io_context io;
+    asio::ip::tcp::acceptor server(io, {asio::ip::address_v4::loopback(), 0});
+    auto url = "http://127.0.0.1:" + std::to_string(server.local_endpoint().port());
+    for (bool stop : {false, true}) {
+        std::vector<bool> results;
+        bool stopped = false;
+        auto capture = std::make_shared<int>();
+        std::weak_ptr<int> lifetime = capture;
+        DhtProxyClient client({}, {}, [] {}, url, "OpenDHT-Test");
+        auto key = InfoHash::get("proxy-shutdown");
+        auto done = [&](bool ok) {
+            results.push_back(ok);
+        };
+
+        client.get(key, GetCallback {[capture = std::move(capture)](const auto&) { return true; }}, done);
+        client.put(key, Value {"pending"}, done);
+        CPPUNIT_ASSERT(results.empty());
+
+        client.shutdown(
+            [&] {
+                stopped = true;
+                CPPUNIT_ASSERT(results == std::vector<bool>(2, false));
+                CPPUNIT_ASSERT(lifetime.expired());
+            },
+            stop);
+        CPPUNIT_ASSERT(stopped);
+        client.periodic(nullptr, 0, {}, clock::now());
+        client.shutdown({}, stop);
+        CPPUNIT_ASSERT(results == std::vector<bool>(2, false));
+    }
+}
+
+void
+DhtProxyClientTester::testGetReleasesCallbacksOnCompletion()
+{
+    auto capture = std::make_shared<int>();
+    std::weak_ptr<int> lifetime = capture;
+    unsigned resultCalls = 0, doneCalls = 0;
+    bool releasedBeforeDone = false;
+    DhtProxyClient client({}, {}, [] {}, "", "OpenDHT-Test", "");
+    client.httpContext_.stop();
+    client.httpClientThread_.join();
+    const auto key = InfoHash::get("proxy-get-lifetime");
+    client.get(key,
+               GetCallback {[&, capture = std::move(capture)](const auto&) {
+                   ++resultCalls;
+                   return true;
+               }},
+               [&](bool ok) {
+                   CPPUNIT_ASSERT(ok);
+                   ++doneCalls;
+                   releasedBeforeDone = lifetime.expired();
+               });
+
+    // Keep the HTTP request alive past completion and drive its callbacks without a server.
+    CPPUNIT_ASSERT_EQUAL(size_t {1}, client.requests_.size());
+    auto request = client.requests_.begin()->second;
+    auto body = Json::writeString(client.jsonBuilder_, Value {"value"}.toJson()) + '\n';
+    request->cbs_.on_body(body.data(), body.size());
+    request->response_.status_code = 200;
+    request->terminate({});
+    client.periodic(nullptr, 0, {}, clock::now());
+    CPPUNIT_ASSERT_EQUAL(1u, resultCalls);
+    CPPUNIT_ASSERT_EQUAL(1u, doneCalls);
+    CPPUNIT_ASSERT(releasedBeforeDone);
+}
+
 } // namespace test
