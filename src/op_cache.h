@@ -179,6 +179,11 @@ public:
 
     bool cancelListen(size_t gtoken, const time_point& now);
     void cancelAll(const std::function<void(size_t)>& onCancel);
+    void removeAllListeners()
+    {
+        for (auto& op : ops)
+            op.second->removeAll();
+    }
     void clear();
 
     time_point expire(const time_point& now, const std::function<void(size_t)>& onCancel);

@@ -156,7 +156,8 @@ public:
     /**
      * SecureDht to Dht proxy
      */
-    void shutdown(ShutdownCallback cb, bool stop = false) override { dht_->shutdown(cb, stop); }
+    void shutdown(ShutdownCallback cb, bool force = false) override;
+    void stop() override;
     void dumpTables() const override { dht_->dumpTables(); }
     inline const InfoHash& getNodeId() const override { return dht_->getNodeId(); }
 
@@ -339,6 +340,7 @@ private:
 
     std::atomic_bool forward_all_ {false};
     bool enableCache_ {false};
+    bool stopping_ {false};
 };
 
 const ValueType CERTIFICATE_TYPE = {8,
