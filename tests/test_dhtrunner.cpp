@@ -648,6 +648,30 @@ DhtRunnerTester::testShutdownCompletesWithPendingPut()
 }
 
 void
+DhtRunnerTester::testShutdownAfterCancelledPut()
+{
+    // Process the puts and cancellation in one turn, before a peer can reply.
+    dht::DhtRunner::Config config;
+    config.threaded = false;
+    std::vector<bool> results;
+    bool stopped = false;
+    dht::DhtRunner node;
+    node.run(0, config);
+    auto key = dht::InfoHash::get("cancel-permanent-put");
+    auto value = std::make_shared<dht::Value>("pending");
+    value->id = 42;
+    for (int i = 0; i < 2; ++i)
+        node.put(key, value, [&](bool ok) { results.push_back(ok); }, dht::time_point::max(), true);
+    node.cancelPut(key, value->id);
+    node.cancelPut(key, value->id);
+    node.shutdown([&] { stopped = true; });
+    node.loop();
+    CPPUNIT_ASSERT(stopped);
+    node.join();
+    CPPUNIT_ASSERT(results == std::vector<bool>({false, false}));
+}
+
+void
 DhtRunnerTester::testSavedPortFallback()
 {
     // A saved port that is already taken by another process (e.g. fast

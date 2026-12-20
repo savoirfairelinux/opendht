@@ -1348,12 +1348,15 @@ bool
 Dht::cancelPut(const InfoHash& id, const Value::Id& vid)
 {
     bool canceled {false};
+    // Each family keeps its own announcement, and only the family that still
+    // holds it completes the pending operation: cancel both before returning.
     auto sr_cancel_put = [&](std::map<InfoHash, Sp<Search>>& srs) {
         auto srp = srs.find(id);
-        return (srp != srs.end()) ? srp->second->cancelPut(vid) : false;
+        auto c = (srp != srs.end()) ? srp->second->cancelPut(vid) : false;
+        canceled = canceled or c;
     };
-    canceled |= sr_cancel_put(dht4.searches);
-    canceled |= sr_cancel_put(dht6.searches);
+    sr_cancel_put(dht4.searches);
+    sr_cancel_put(dht6.searches);
     if (canceled) {
         auto st = store.find(id);
         if (st != store.end()) {
