@@ -37,6 +37,8 @@ constexpr char RESP_MSG_DESTINATION_NOT_FOUND[] = "{\"err\":\"No destination fou
 #endif
 #ifdef OPENDHT_PUSH_NOTIFICATIONS
 constexpr char RESP_MSG_NO_TOKEN[] = "{\"err\":\"No token\"}";
+constexpr char RESP_MSG_INVALID_PING_ID[] = "{\"err\":\"Invalid ping_id\"}";
+constexpr char RESP_MSG_PUSH_UNAVAILABLE[] = "{\"err\":\"Push unavailable\"}";
 #endif
 
 constexpr const std::chrono::minutes PRINT_STATS_PERIOD {2};
@@ -318,7 +320,7 @@ DhtProxyServer::DhtProxyServer(const std::shared_ptr<DhtRunner>& dht,
                                 ec);
         if (ec)
             throw std::runtime_error("Error setting tls context options: " + ec.message());
-        // add more security options
+            // add more security options
 #ifdef SSL_OP_NO_RENEGOTIATION
         SSL_CTX_set_options(tls_context.native_handle(), SSL_OP_NO_RENEGOTIATION); // CVE-2009-3555
 #endif
@@ -916,11 +918,27 @@ DhtProxyServer::pingPush(restinio::request_handle_t request, restinio::router::r
         Json::Value json;
         json["to"] = root["client_id"];
         json["pong"] = true;
-        sendPushNotification(pushToken, std::move(json), type, true, topic, "ping");
+        if (root.isMember("ping_id")) {
+            const auto& id = root["ping_id"];
+            if (!id.isString() || id.asString().empty() || id.asString().size() > 64) {
+                auto response = initHttpResponse(request->create_response(restinio::status_bad_request()));
+                response.set_body(RESP_MSG_INVALID_PING_ID);
+                return response.done();
+            }
+            json["ping_id"] = id;
+        }
+        // The ping ID travels in the application data, the audit reference in the gorush envelope.
+        if (!sendPushNotification(pushToken, std::move(json), type, true, topic, "ping")) {
+            auto response = initHttpResponse(request->create_response(restinio::status_service_unavailable()));
+            response.set_body(RESP_MSG_PUSH_UNAVAILABLE);
+            return response.done();
+        }
+        auto response = initHttpResponse(request->create_response(restinio::status_accepted()));
+        response.set_body("{}");
+        return response.done();
     } catch (...) {
         return serverError(*request);
     }
-    return restinio::request_handling_status_t::accepted;
 }
 
 RequestStatus
@@ -1227,7 +1245,7 @@ DhtProxyServer::handlePushListen(const InfoHash& infoHash,
     return true;
 }
 
-void
+bool
 DhtProxyServer::sendPushNotification(const std::string& token,
                                      Json::Value&& json,
                                      PushType type,
@@ -1255,7 +1273,7 @@ DhtProxyServer::sendPushNotification(const std::string& token,
     if (pushServer_.empty() && type != PushType::UnifiedPush) {
         if (!auditId.empty())
             pushAuditLogger_->error("push_audit notif_id={} stage=proxy_no_gateway", auditId);
-        return;
+        return false;
     }
 
     unsigned reqid = 0;
@@ -1301,7 +1319,7 @@ DhtProxyServer::sendPushNotification(const std::string& token,
                 } catch (const std::exception& e) {
                     if (logger_)
                         logger_->error("[proxy:server] [notification] encryption failed: {}", e.what());
-                    return;
+                    return false;
                 }
             } else {
                 request->set_body(payloadStr);
@@ -1404,6 +1422,7 @@ DhtProxyServer::sendPushNotification(const std::string& token,
         default:
             break;
         }
+        return true;
     } catch (const std::exception& e) {
         if (!auditId.empty())
             pushAuditLogger_->error("push_audit notif_id={} stage=proxy_exception", auditId);
@@ -1413,6 +1432,7 @@ DhtProxyServer::sendPushNotification(const std::string& token,
             std::lock_guard l(requestLock_);
             requests_.erase(reqid);
         }
+        return false;
     }
 }
 

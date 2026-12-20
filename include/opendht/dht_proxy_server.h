@@ -22,7 +22,7 @@ namespace dht {
 // Appended only: the values are serialized as integers by MSGPACK_ADD_ENUM,
 // so reordering would break compatibility with deployed proxies.
 enum class PushType { None = 0, Android, iOS, UnifiedPush, Huawei };
-}
+} // namespace dht
 MSGPACK_ADD_ENUM(dht::PushType)
 
 namespace Json {
@@ -289,6 +289,7 @@ private:
     PushType getTypeFromString(const std::string& type);
     std::string getDefaultTopic(PushType type);
 
+    /** POST /node/pingPush echoes an optional ping_id in the pong. HTTP 202 is not a delivery receipt. */
     RequestStatus pingPush(restinio::request_handle_t request, restinio::router::route_params_t /*params*/);
     /**
      * Subscribe to push notifications for an iOS or Android device.
@@ -315,7 +316,7 @@ private:
      * @param key of the device
      * @param json, the content to send
      */
-    void sendPushNotification(const std::string& key,
+    bool sendPushNotification(const std::string& key,
                               Json::Value&& json,
                               PushType type,
                               bool highPriority,
