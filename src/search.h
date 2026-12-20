@@ -665,12 +665,15 @@ struct Dht::Search
         return {};
     }
 
-    bool cancelPut(Value::Id vid)
+    bool cancelPut(Value::Id vid, std::vector<DoneCallback>& pending)
     {
         bool canceled {false};
         for (auto it = announce.begin(); it != announce.end();) {
             if (it->value->id == vid) {
                 canceled = true;
+                pending.insert(pending.end(),
+                               std::make_move_iterator(it->callbacks.begin()),
+                               std::make_move_iterator(it->callbacks.end()));
                 it = announce.erase(it);
             } else
                 ++it;
