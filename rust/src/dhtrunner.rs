@@ -750,6 +750,8 @@ impl DhtRunner {
         }
     }
 
+    /// Stops the runner and completes any pending one-shot operations with `false`
+    /// on the calling thread. Dropping the runner has the same effect.
     pub fn join(&mut self) -> io::Result<()> {
         result(unsafe { ffi::dht_runner_join(self.as_ptr()) })
     }
