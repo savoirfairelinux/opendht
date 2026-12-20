@@ -33,6 +33,14 @@ get_cb(const dht_value* value, void* user_data)
 }
 
 static bool
+query_cb(const dht_query_result* result, void* user_data)
+{
+    (void) result;
+    ++*(int*) user_data;
+    return true;
+}
+
+static bool
 listen_cb(const dht_value* value, bool expired, void* user_data)
 {
     (void) expired;
@@ -163,6 +171,25 @@ main(void)
     assert(released == 1);
     assert(completed >= 10);
     dht_op_token_delete(token);
+
+    int put_completed = 0;
+    int get_completed = 0;
+    int query_completed = 0;
+    assert(dht_runner_run_config(runner, 0, &config) == 0);
+    value = dht_value_with_id_new(invalid, sizeof(invalid), 42);
+    dht_runner_put(runner, &hash, value, done_cb, &put_completed, false);
+    dht_value_unref(value);
+    dht_runner_cancel_put(runner, &hash, 42);
+    dht_runner_get(runner, &hash, get_cb, done_cb, &get_completed);
+    dht_runner_query(runner, &hash, "SELECT id", query_cb, done_cb, &query_completed);
+    assert(put_completed == 0 && get_completed == 0 && query_completed == 0);
+    assert(dht_runner_join(runner) == 0);
+    assert(put_completed == 10 && get_completed == 10 && query_completed == 10);
+
+    int rejected = 0;
+    dht_runner_query(runner, &hash, "SELECT id WHERE unknown_field=1", query_cb, done_cb, &rejected);
+    assert(rejected == 10);
+
     assert(dht_runner_run(runner, 0) == 0);
     assert(dht_runner_join(runner) == 0);
     dht_runner_delete(runner);

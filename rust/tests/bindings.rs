@@ -202,6 +202,31 @@ fn join_releases_pending_callbacks_and_allows_restart() {
 }
 
 #[test]
+fn joining_before_put_cancellation_completes_releases_the_callback() {
+    let mut runner = DhtRunner::new();
+    let mut config = DhtRunnerConfig::new();
+    config.threaded = false;
+    runner.run_config(0, config).unwrap();
+    let hash = InfoHash::get("pending put ownership");
+    let released = Arc::new(AtomicUsize::new(0));
+    let counter = DropCounter(released.clone());
+    let (sent, received) = mpsc::channel();
+    runner.put(
+        &hash,
+        Value::with_id(b"pending", 42),
+        move |ok| {
+            let _ = &counter;
+            sent.send(ok).unwrap();
+        },
+        true,
+    );
+    runner.cancel_put(&hash, 42);
+    runner.join().unwrap();
+    assert!(!received.recv_timeout(Duration::from_secs(5)).unwrap());
+    assert_eq!(released.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn nonthreaded_loop_executes_owned_callbacks() {
     let mut runner = DhtRunner::new();
     let mut config = DhtRunnerConfig::new();
