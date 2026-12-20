@@ -67,27 +67,37 @@ Dht::Kad::getStatus(time_point now) const
 }
 
 void
-Dht::shutdown(ShutdownCallback cb, bool stop)
+Dht::stop()
+{
+    stopBootstrap();
+    while (not onConnectCallbacks_.empty())
+        onConnectCallbacks_.pop();
+    std::vector<DoneCallback> pending;
+    for (auto* kad : {&dht4, &dht6}) {
+        SearchMap detached;
+        detached.swap(kad->searches);
+        for (auto& entry : detached)
+            entry.second->takeCallbacks(pending);
+    }
+    listeners.clear();
+    for (auto& entry : store) {
+        entry.second.local_listeners.clear();
+        entry.second.listeners.clear();
+    }
+    network_engine.clear();
+    for (auto& cb : pending)
+        if (cb)
+            cb(false, {});
+}
+
+void
+Dht::shutdown(ShutdownCallback cb, bool force)
 {
     if (not persistPath.empty())
         saveState(persistPath);
 
-    if (stop) {
-        for (auto dht : {&dht4, &dht6}) {
-            for (auto& sr : dht->searches) {
-                for (const auto& r : sr.second->callbacks)
-                    r.second.done_cb(false, {});
-                sr.second->callbacks.clear();
-                for (const auto& a : sr.second->announce) {
-                    for (auto& cb : a.callbacks)
-                        cb(false, {});
-                }
-                sr.second->announce.clear();
-                sr.second->listeners.clear();
-            }
-        }
-        network_engine.clear();
-    }
+    if (force)
+        stop();
 
     if (not maintain_storage) {
         if (cb)
@@ -97,8 +107,10 @@ Dht::shutdown(ShutdownCallback cb, bool stop)
 
     // Last store maintenance
     scheduler.syncTime();
-    auto remaining = std::make_shared<int>(0);
-    auto str_donecb = [=](bool, const std::vector<Sp<Node>>&) {
+    // An announce can finish synchronously during registration. Keep an extra
+    // count until all storage maintenance has been scheduled.
+    auto remaining = std::make_shared<size_t>(1);
+    auto str_donecb = [this, remaining, cb = std::move(cb)](bool, const std::vector<Sp<Node>>&) {
         --*remaining;
         if (logger_)
             logger_->warn("Shutting down node: {} ops remaining", *remaining);
@@ -113,10 +125,7 @@ Dht::shutdown(ShutdownCallback cb, bool stop)
     if (logger_)
         logger_->warn("Shutting down node: after storage, {} ops", *remaining);
 
-    if (!*remaining) {
-        if (cb)
-            cb();
-    }
+    str_donecb(true, {});
 }
 
 bool
@@ -896,7 +905,7 @@ Dht::search(const InfoHash& id,
         } else {
             for (auto it = srs.begin(); it != srs.end(); ++it) {
                 auto& s = *it->second;
-                if ((s.done or s.expired) and s.announce.empty() and s.listeners.empty()) {
+                if ((s.done or s.expired) and s.callbacks.empty() and s.announce.empty() and s.listeners.empty()) {
                     sr = it->second;
                     if (sr->nextSearchStep)
                         scheduler.cancel(sr->nextSearchStep);
@@ -1115,12 +1124,19 @@ Dht::put(const InfoHash& id, Sp<Value> val, DoneCallback callback, time_point cr
     if (logger_)
         logger_->debug("put: adding {} → {}", id.to_view(), val->toString());
 
-    auto op = std::make_shared<OpStatus>();
-    auto donecb = [callback](const std::vector<Sp<Node>>& nodes, OpStatus& op) {
-        // Callback as soon as the value is announced on one of the available networks
-        if (callback and not op.status.done and (op.status4.done && op.status6.done)) {
-            callback(op.status4.ok or op.status6.ok, nodes);
-            op.status.done = true;
+    struct PutStatus : OpStatus
+    {
+        DoneCallback callback;
+    };
+    auto op = std::make_shared<PutStatus>();
+    op->callback.swap(callback);
+    auto donecb = [op](OpStatus::Status& status, bool ok, const std::vector<Sp<Node>>& nodes) {
+        status = {true, ok};
+        if (op->status4.done && op->status6.done) {
+            DoneCallback done;
+            done.swap(op->callback);
+            if (done)
+                done(op->status4.ok or op->status6.ok, nodes);
         }
     };
     announce(
@@ -1130,9 +1146,7 @@ Dht::put(const InfoHash& id, Sp<Value> val, DoneCallback callback, time_point cr
         [=](bool ok4, const std::vector<Sp<Node>>& nodes) {
             if (logger_)
                 logger_->debug("Announce done IPv4 {}", ok4);
-            auto& o = *op;
-            o.status4 = {true, ok4};
-            donecb(nodes, o);
+            donecb(op->status4, ok4, nodes);
         },
         created,
         permanent);
@@ -1143,9 +1157,7 @@ Dht::put(const InfoHash& id, Sp<Value> val, DoneCallback callback, time_point cr
         [=](bool ok6, const std::vector<Sp<Node>>& nodes) {
             if (logger_)
                 logger_->debug("Announce done IPv6 {}", ok6);
-            auto& o = *op;
-            o.status6 = {true, ok6};
-            donecb(nodes, o);
+            donecb(op->status6, ok6, nodes);
         },
         created,
         permanent);
@@ -2567,24 +2579,31 @@ Dht::insertNode(const InfoHash& id, const SockAddr& addr)
 void
 Dht::pingNode(SockAddr sa, DoneCallbackSimple&& cb)
 {
+    if (sa.getFamily() != AF_INET && sa.getFamily() != AF_INET6) {
+        if (cb)
+            cb(false);
+        return;
+    }
     scheduler.syncTime();
     if (logger_)
         logger_->debug("Sending ping to {}", sa);
+    auto callback = std::make_shared<DoneCallbackSimple>();
+    callback->swap(cb);
     auto& count = dht(sa.getFamily()).pending_pings;
     count++;
+    auto complete = [&count, callback](bool ok) {
+        count--;
+        DoneCallbackSimple done;
+        done.swap(*callback);
+        if (done)
+            done(ok);
+    };
     network_engine.sendPing(
         std::move(sa),
-        [&count, cb](const net::Request&, net::RequestAnswer&&) {
-            count--;
-            if (cb)
-                cb(true);
-        },
-        [&count, cb](const net::Request&, bool last) {
-            if (last) {
-                count--;
-                if (cb)
-                    cb(false);
-            }
+        [complete](const net::Request&, net::RequestAnswer&&) { complete(true); },
+        [complete](const net::Request&, bool last) {
+            if (last)
+                complete(false);
         });
 }
 

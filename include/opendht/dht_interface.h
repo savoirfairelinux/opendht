@@ -47,10 +47,11 @@ public:
 
     /**
      * Performs final operations before quitting.
-     * stop: if true, cancel ongoing operations and call their 'done'
-     *       callbacks synchronously.
+     * If force is true, finish outstanding operations synchronously and
+     * release their callbacks. No more results are delivered for those operations.
+     * The shutdown callback may still wait for final storage maintenance.
      */
-    virtual void shutdown(ShutdownCallback cb, bool stop = false) = 0;
+    virtual void shutdown(ShutdownCallback cb, bool force = false) = 0;
 
     /**
      * Returns true if the node is running (have access to an open socket).
@@ -88,8 +89,8 @@ public:
      * The operation will start as soon as the node is connected to the network.
      * @param cb a function called when new values are found on the network.
      *         It should return false to stop the operation.
-     * @param donecb a function called when the operation is complete.
-                  cb and donecb won't be called again afterward.
+     * @param donecb a function called once when the operation is complete,
+     *               after releasing the result callback.
      * @param f a filter function used to prefilter values.
      */
     virtual void get(
@@ -106,15 +107,15 @@ public:
         = 0;
 
     /**
-      * Similar to Dht::get, but sends a Query to filter data remotely.
-      * @param key the key for which to query data for.
-      * @param cb a function called when new values are found on the network.
-      *         It should return false to stop the operation.
-      * @param done_cb a function called when the operation is complete.
-                      cb and done_cb won't be called again afterward.
-      * @param q a query used to filter values on the remotes before they send a
-      *        response.
-      */
+     * Similar to Dht::get, but sends a Query to filter data remotely.
+     * @param key the key for which to query data for.
+     * @param cb a function called when new values are found on the network.
+     *         It should return false to stop the operation.
+     * @param done_cb a function called once when the operation is complete,
+     *                after releasing the result callback.
+     * @param q a query used to filter values on the remotes before they send a
+     *        response.
+     */
     virtual void query(const InfoHash& key, QueryCallback cb, DoneCallback done_cb = {}, Query&& q = {}) = 0;
     virtual void query(const InfoHash& key, QueryCallback cb, DoneCallbackSimple done_cb = {}, Query&& q = {}) = 0;
 
@@ -260,6 +261,13 @@ public:
      * @param notification to process
      */
     virtual PushNotificationResult pushNotificationReceived(const std::map<std::string, std::string>& data) = 0;
+
+    /**
+     * Cancel outstanding operations and release their callbacks synchronously.
+     * Backends that persist state or maintain storage during shutdown override
+     * this method to skip that work.
+     */
+    virtual void stop() { shutdown({}, true); }
 
 protected:
     std::shared_ptr<Logger> logger_ {};

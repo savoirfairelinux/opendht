@@ -466,6 +466,7 @@ public:
     size_t getPartialCount() const { return partial_messages.size(); }
 
 private:
+    void clear(bool completePings);
     struct PartialMessage;
 
     /***************

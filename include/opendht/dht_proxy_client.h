@@ -4,6 +4,7 @@
 
 #include <functional>
 #include <mutex>
+#include <set>
 
 #include "callbacks.h"
 #include "def.h"
@@ -84,7 +85,7 @@ public:
     /**
      * Performs final operations before quitting.
      */
-    void shutdown(ShutdownCallback cb, bool) override;
+    void shutdown(ShutdownCallback cb, bool force = false) override;
 
     /**
      * Returns true if the node is running (have access to an open socket).
@@ -235,14 +236,15 @@ public:
      * @param q a query used to filter values on the remotes before they send a
      *          response.
      */
-    virtual void query(const InfoHash& /*key*/,
-                       QueryCallback /*cb*/,
-                       DoneCallback /*done_cb*/ = {},
-                       Query&& /*q*/ = {}) override
-    {}
+    virtual void query(const InfoHash& /*key*/, QueryCallback cb, DoneCallback done_cb = {}, Query&& /*q*/ = {}) override
+    {
+        cb = {};
+        if (done_cb)
+            done_cb(false, {});
+    }
     virtual void query(const InfoHash& key, QueryCallback cb, DoneCallbackSimple done_cb = {}, Query&& q = {}) override
     {
-        query(key, cb, bindDoneCb(std::move(done_cb)), std::forward<Query>(q));
+        query(key, std::move(cb), bindDoneCb(std::move(done_cb)), std::forward<Query>(q));
     }
 
     /**
@@ -261,7 +263,11 @@ public:
      */
     bool cancelPut(const InfoHash&, const Value::Id&) override;
 
-    void pingNode(SockAddr, DoneCallbackSimple&& /*cb*/ = {}) override {}
+    void pingNode(SockAddr, DoneCallbackSimple&& cb = {}) override
+    {
+        if (cb)
+            cb(false);
+    }
 
     virtual void registerType(const ValueType& type) override { types.registerType(type); }
     const ValueType& getType(ValueType::Id type_id) const override { return types.getType(type_id); }
@@ -306,7 +312,7 @@ private:
      * Start the connection with a server.
      */
     void startProxy();
-    void stop();
+    void stopHttpClient();
 
     /**
      * Get informations from the proxy node
@@ -326,6 +332,8 @@ private:
 
     struct Listener;
     struct OperationState;
+    struct PendingOperation;
+    void completeOperation(const Sp<PendingOperation>& op, bool ok);
     enum class ListenMethod {
         LISTEN,
         SUBSCRIBE,
@@ -419,6 +427,8 @@ private:
      */
     std::mutex lockCallbacks_;
     std::vector<std::function<void()>> callbacks_;
+    // Submitted GETs and PUTs, owned by the thread driving periodic()/shutdown().
+    std::set<Sp<PendingOperation>> pendingOperations_;
 
     Sp<InfoState> infoState_;
 

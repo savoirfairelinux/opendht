@@ -141,7 +141,7 @@ NetworkEngine::NetworkEngine(InfoHash& myid,
 
 NetworkEngine::~NetworkEngine()
 {
-    clear();
+    clear(false);
 }
 
 void
@@ -329,12 +329,22 @@ NetworkEngine::isRunning(sa_family_t af) const
 void
 NetworkEngine::clear()
 {
-    for (auto& request : requests) {
-        request.second->cancel();
+    clear(true);
+}
+
+void
+NetworkEngine::clear(bool completePings)
+{
+    decltype(requests) pending;
+    pending.swap(requests);
+    partial_messages.clear();
+    for (auto& request : pending) {
+        if (completePings && request.second->getType() == MessageType::Ping)
+            request.second->setExpired();
+        else
+            request.second->cancel();
         request.second->node->setExpired();
     }
-    requests.clear();
-    partial_messages.clear();
 }
 
 void

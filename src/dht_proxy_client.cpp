@@ -23,6 +23,25 @@ struct DhtProxyClient::OperationState
     std::atomic_bool stop {false};
 };
 
+struct DhtProxyClient::PendingOperation : OperationState
+{
+    GetCallback results;
+    DoneCallback done;
+};
+
+void
+DhtProxyClient::completeOperation(const Sp<PendingOperation>& op, bool ok)
+{
+    if (pendingOperations_.erase(op) == 0)
+        return;
+    op->stop = true;
+    op->results = {};
+    DoneCallback done;
+    done.swap(op->done);
+    if (done)
+        done(ok, {});
+}
+
 struct DhtProxyClient::Listener
 {
     // The proxy server is a single logical source that re-delivers values
@@ -188,33 +207,32 @@ DhtProxyClient::handleProxyConfirm(const asio::error_code& ec)
 
 DhtProxyClient::~DhtProxyClient()
 {
-    stop();
+    stopHttpClient();
 }
 
 void
-DhtProxyClient::stop()
+DhtProxyClient::stopHttpClient()
 {
     if (not isDestroying_.exchange(true)) {
-        std::shared_ptr<http::Resolver> resolver;
-        {
-            std::lock_guard l(resolverLock_);
-            resolver = std::move(resolver_);
-        }
-        if (resolver)
-            resolver->cancel();
-        cancelAllListeners();
-        if (infoState_)
-            infoState_->cancel = true;
-        {
-            std::lock_guard lock(requestLock_);
-            for (auto& request : requests_)
-                request.second->cancel();
-        }
         if (not httpContext_.stopped())
             httpContext_.stop();
         if (httpClientThread_.joinable())
             httpClientThread_.join();
+        {
+            std::lock_guard lock(lockCurrentProxyInfos_);
+            statusIpv4_ = statusIpv6_ = NodeStatus::Disconnected;
+        }
+        // Pending operations are completed by shutdown(), independently of HTTP request destruction.
+        for (auto& request : requests_)
+            request.second->add_on_state_change_callback({});
         requests_.clear();
+        Sp<http::Resolver> resolver;
+        {
+            std::lock_guard lock(resolverLock_);
+            resolver.swap(resolver_);
+        }
+        while (not onConnectCallbacks_.empty())
+            onConnectCallbacks_.pop();
     }
 }
 
@@ -250,7 +268,8 @@ DhtProxyClient::cancelAllListeners()
             if (l == s.second.listeners.end())
                 return;
             l->second.opstate->stop.store(true);
-            l->second.request->cancel();
+            if (l->second.request)
+                l->second.request->cancel();
             // implicit request.reset()
             s.second.listeners.erase(token);
         });
@@ -258,9 +277,24 @@ DhtProxyClient::cancelAllListeners()
 }
 
 void
-DhtProxyClient::shutdown(ShutdownCallback cb, bool)
+DhtProxyClient::shutdown(ShutdownCallback cb, bool force)
 {
-    stop();
+    stopHttpClient();
+    // Forced shutdown discards queued HTTP replies, then fails their operations.
+    if (not force)
+        periodic(nullptr, 0, {}, clock::now());
+    cancelAllListeners();
+    decltype(searches_) searches;
+    {
+        std::lock_guard lock(searchLock_);
+        searches.swap(searches_);
+    }
+    searches.clear();
+    callbacks_.clear();
+    while (not pendingOperations_.empty()) {
+        auto op = *pendingOperations_.begin();
+        completeOperation(op, false);
+    }
     if (cb)
         cb();
 }
@@ -322,10 +356,16 @@ DhtProxyClient::get(const InfoHash& key, GetCallback cb, DoneCallback donecb, Va
         logger_->debug("[proxy:client] [get] [search {}]", key.to_view());
 
     if (isDestroying_) {
+        cb = {};
         if (donecb)
             donecb(false, {});
         return;
     }
+    auto opstate = std::make_shared<PendingOperation>();
+    const bool hasResults = bool(cb);
+    opstate->results.swap(cb);
+    opstate->done.swap(donecb);
+    pendingOperations_.insert(opstate);
     try {
         auto request = buildRequest("/key/" + key.toString());
         auto reqid = request->id();
@@ -333,14 +373,12 @@ DhtProxyClient::get(const InfoHash& key, GetCallback cb, DoneCallback donecb, Va
         request->set_method(restinio::http_method_get());
         setHeaderFields(*request);
 
-        auto opstate = std::make_shared<OperationState>();
-
         request->add_on_body_callback([this,
                                        key,
                                        opstate,
                                        filter = Value::Filter::chain(std::move(f), w.getFilter()),
                                        rxBuf = std::make_shared<LineSplit>(),
-                                       cb](const char* at, size_t length) {
+                                       hasResults](const char* at, size_t length) {
             try {
                 rxBuf->append(at, length);
                 // one value per body line
@@ -354,15 +392,18 @@ DhtProxyClient::get(const InfoHash& key, GetCallback cb, DoneCallback donecb, Va
                         return;
                     }
                     auto value = std::make_shared<Value>(json);
-                    if ((not filter or filter(*value)) and cb)
+                    if (hasResults and (not filter or filter(*value)))
                         values.emplace_back(std::move(value));
                 }
-                if (not values.empty() and cb) {
+                if (not values.empty()) {
                     {
                         std::lock_guard lock(lockCallbacks_);
-                        callbacks_.emplace_back([opstate, cb, values = std::move(values)]() {
-                            if (not opstate->stop.load() and not cb(values)) {
-                                opstate->stop.store(true);
+                        callbacks_.emplace_back([opstate, values = std::move(values)]() {
+                            if (opstate->stop)
+                                return;
+                            if (not opstate->results(values)) {
+                                opstate->stop = true;
+                                opstate->results = {};
                             }
                         });
                     }
@@ -374,23 +415,20 @@ DhtProxyClient::get(const InfoHash& key, GetCallback cb, DoneCallback donecb, Va
                 opstate->ok.store(false);
             }
         });
-        request->add_on_done_callback([this, reqid, opstate, donecb, key](const http::Response& response) {
-            if (response.status_code != 200) {
+        request->add_on_done_callback([this, reqid, opstate, key](const http::Response& response) {
+            const bool ok = response.status_code == 200 && not response.aborted;
+            if (not ok)
+                opstate->ok.store(false);
+            {
+                std::lock_guard lock(lockCallbacks_);
+                callbacks_.emplace_back([this, opstate]() { completeOperation(opstate, opstate->ok); });
+            }
+            loopSignal_();
+            if (not ok) {
                 if (logger_)
                     logger_->error("[proxy:client] [get {}] failed with code={}", key.to_view(), response.status_code);
-                opstate->ok.store(false);
                 if (not response.aborted and response.status_code == 0)
                     opFailed();
-            }
-            if (donecb) {
-                {
-                    std::lock_guard lock(lockCallbacks_);
-                    callbacks_.emplace_back([donecb, opstate]() {
-                        donecb(opstate->ok, {});
-                        opstate->stop.store(true);
-                    });
-                }
-                loopSignal_();
             }
             if (not isDestroying_) {
                 std::lock_guard l(requestLock_);
@@ -405,6 +443,9 @@ DhtProxyClient::get(const InfoHash& key, GetCallback cb, DoneCallback donecb, Va
     } catch (const std::exception& e) {
         if (logger_)
             logger_->error("[proxy:client] [get {}] error: {}", key.to_view(), e.what());
+        completeOperation(opstate, false);
+    } catch (...) {
+        completeOperation(opstate, false);
     }
 }
 
@@ -438,20 +479,36 @@ DhtProxyClient::put(const InfoHash& key, Sp<Value> val, DoneCallback cb, time_po
             search.pendingPuts.emplace(val);
         }
     }
-    doPut(
-        key,
-        val,
-        [this, cb, ok](bool result) {
-            if (ok)
-                *ok = result;
-            if (cb) {
-                std::lock_guard lock(lockCallbacks_);
-                callbacks_.emplace_back([cb, result]() { cb(result, {}); });
-            }
-            loopSignal_();
-        },
-        created,
-        permanent);
+    Sp<PendingOperation> op;
+    if (cb) {
+        op = std::make_shared<PendingOperation>();
+        op->done.swap(cb);
+        pendingOperations_.insert(op);
+    }
+    try {
+        doPut(
+            key,
+            val,
+            [this, op, ok](bool result) {
+                if (ok)
+                    *ok = result;
+                if (op) {
+                    std::lock_guard lock(lockCallbacks_);
+                    callbacks_.emplace_back([this, op, result]() { completeOperation(op, result); });
+                }
+                loopSignal_();
+            },
+            created,
+            permanent);
+    } catch (const std::exception& e) {
+        if (logger_)
+            logger_->error("[proxy:client] [put {}] failed to start: {}", key, e.what());
+        if (op)
+            completeOperation(op, false);
+    } catch (...) {
+        if (op)
+            completeOperation(op, false);
+    }
 }
 
 void
@@ -525,9 +582,9 @@ DhtProxyClient::doPut(const InfoHash& key, Sp<Value> val, DoneCallbackSimple cb,
         }
         request->set_body(Json::writeString(jsonBuilder_, json));
         request->add_on_done_callback([this, reqid, cb, val, key, permanent](const http::Response& response) {
-            bool ok = response.status_code == 200;
-            if (ok) {
-                if (val->id == Value::INVALID_ID) {
+            bool ok = response.status_code == 200 && not response.aborted;
+            try {
+                if (ok && val->id == Value::INVALID_ID) {
                     std::string err;
                     Json::Value parsedValue;
                     if (jsonReader_->parse(response.body.data(),
@@ -557,12 +614,16 @@ DhtProxyClient::doPut(const InfoHash& key, Sp<Value> val, DoneCallbackSimple cb,
                         if (logger_)
                             logger_->error("[proxy:client] [put] failed to parse value from server: {}", err);
                     }
+                } else if (not ok) {
+                    if (logger_)
+                        logger_->error("[proxy:client] [put] failed with code={:d}", response.status_code);
+                    if (not response.aborted and response.status_code == 0)
+                        opFailed();
                 }
-            } else {
+            } catch (const std::exception& e) {
+                ok = false;
                 if (logger_)
-                    logger_->error("[proxy:client] [put] failed with code={:d}", response.status_code);
-                if (not response.aborted and response.status_code == 0)
-                    opFailed();
+                    logger_->error("[proxy:client] [put {}] error processing reply: {}", key, e.what());
             }
             if (cb)
                 cb(ok);
@@ -579,6 +640,8 @@ DhtProxyClient::doPut(const InfoHash& key, Sp<Value> val, DoneCallbackSimple cb,
     } catch (const std::exception& e) {
         if (logger_)
             logger_->error("[proxy:client] [put {}] error: {}", key, e.what());
+        if (cb)
+            cb(false);
         opFailed();
     }
 }
@@ -589,6 +652,7 @@ DhtProxyClient::doPut(const InfoHash& key, Sp<Value> val, DoneCallbackSimple cb,
 std::vector<Sp<Value>>
 DhtProxyClient::getPut(const InfoHash& key) const
 {
+    std::lock_guard lock(searchLock_);
     std::vector<Sp<Value>> ret;
     auto search = searches_.find(key);
     if (search != searches_.end()) {
@@ -605,6 +669,7 @@ DhtProxyClient::getPut(const InfoHash& key) const
 Sp<Value>
 DhtProxyClient::getPut(const InfoHash& key, const Value::Id& id) const
 {
+    std::lock_guard lock(searchLock_);
     auto search = searches_.find(key);
     if (search == searches_.end())
         return {};
@@ -621,6 +686,7 @@ DhtProxyClient::getPut(const InfoHash& key, const Value::Id& id) const
 bool
 DhtProxyClient::cancelPut(const InfoHash& key, const Value::Id& id)
 {
+    std::lock_guard lock(searchLock_);
     auto search = searches_.find(key);
     if (search == searches_.end())
         return false;

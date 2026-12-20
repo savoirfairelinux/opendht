@@ -55,6 +55,21 @@ SecureDht::~SecureDht()
     dht_.reset();
 }
 
+void
+SecureDht::shutdown(ShutdownCallback cb, bool force)
+{
+    if (force)
+        stopping_ = true;
+    dht_->shutdown(std::move(cb), force);
+}
+
+void
+SecureDht::stop()
+{
+    stopping_ = true;
+    dht_->stop();
+}
+
 ValueType
 SecureDht::secureType(ValueType&& type)
 {
@@ -345,7 +360,7 @@ SecureDht::listen(const InfoHash& id, GetCallback cb, Value::Filter f, Where w)
 void
 SecureDht::putSigned(const InfoHash& hash, Sp<Value> val, DoneCallback callback, bool permanent)
 {
-    if (not key_ or not hash or not val) {
+    if (stopping_ or not key_ or not hash or not val) {
         if (callback)
             callback(false, {});
         return;
@@ -381,8 +396,21 @@ SecureDht::putSigned(const InfoHash& hash, Sp<Value> val, DoneCallback callback,
             }
             return true;
         },
-        [hash, val, this, callback, permanent](bool /* ok */) {
-            sign(*val);
+        [hash, val, this, callback = std::move(callback), permanent](bool) {
+            if (stopping_) {
+                if (callback)
+                    callback(false, {});
+                return;
+            }
+            try {
+                sign(*val);
+            } catch (const std::exception& e) {
+                if (logger_)
+                    logger_->error("Error signing data: {}", e.what());
+                if (callback)
+                    callback(false, {});
+                return;
+            }
             dht_->put(hash, val, callback, time_point::max(), permanent);
         },
         Value::IdFilter(val->id),
@@ -392,7 +420,7 @@ SecureDht::putSigned(const InfoHash& hash, Sp<Value> val, DoneCallback callback,
 void
 SecureDht::putEncrypted(const InfoHash& hash, const PkId& to, Sp<Value> val, DoneCallback callback, bool permanent)
 {
-    if (not key_) {
+    if (stopping_ or not key_ or not val) {
         if (callback)
             callback(false, {});
         return;
@@ -400,21 +428,14 @@ SecureDht::putEncrypted(const InfoHash& hash, const PkId& to, Sp<Value> val, Don
     findPublicKey(to,
                   [this, hash, val = std::move(val), callback = std::move(callback), permanent](
                       const Sp<crypto::PublicKey>& pk) {
-                      if (!pk || !*pk) {
+                      if (stopping_ || !pk || !*pk) {
                           if (callback)
                               callback(false, {});
                           return;
                       }
                       if (logger_)
                           logger_->warn("Encrypting data for PK: {}", pk->getLongId());
-                      try {
-                          dht_->put(hash, encrypt(*val, *pk), callback, time_point::max(), permanent);
-                      } catch (const std::exception& e) {
-                          if (logger_)
-                              logger_->error("Error putting encrypted data: {}", e.what());
-                          if (callback)
-                              callback(false, {});
-                      }
+                      putEncrypted(hash, *pk, val, callback, permanent);
                   });
 }
 
@@ -422,21 +443,24 @@ void
 SecureDht::putEncrypted(
     const InfoHash& hash, const crypto::PublicKey& pk, Sp<Value> val, DoneCallback callback, bool permanent)
 {
-    if (not key_) {
+    if (stopping_ or not key_ or not val) {
         if (callback)
             callback(false, {});
         return;
     }
     if (logger_)
         logger_->warn("Encrypting data for PK: {}", pk.getLongId());
+    std::shared_ptr<Value> encrypted;
     try {
-        dht_->put(hash, encrypt(*val, pk), callback, time_point::max(), permanent);
+        encrypted = std::make_shared<Value>(encrypt(*val, pk));
     } catch (const std::exception& e) {
         if (logger_)
-            logger_->error("Error putting encrypted data: {}", e.what());
+            logger_->error("Error encrypting data: {}", e.what());
         if (callback)
             callback(false, {});
+        return;
     }
+    dht_->put(hash, std::move(encrypted), std::move(callback), time_point::max(), permanent);
 }
 
 void

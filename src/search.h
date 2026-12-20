@@ -490,13 +490,28 @@ struct Dht::Search
         if (opExpirationJob)
             opExpirationJob->cancel();
         for (auto& g : callbacks) {
-            g.second.done_cb(false, {});
-            g.second.done_cb = {};
+            if (g.second.done_cb)
+                g.second.done_cb(false, {});
         }
         for (auto& a : announce) {
             for (auto& cb : a.callbacks)
                 cb(false, {});
             a.callbacks.clear();
+        }
+        clear();
+    }
+
+    void takeCallbacks(std::vector<DoneCallback>& pending)
+    {
+        for (auto& get : callbacks) {
+            pending.emplace_back();
+            pending.back().swap(get.second.done_cb);
+        }
+        for (auto& put : announce) {
+            pending.insert(pending.end(),
+                           std::make_move_iterator(put.callbacks.begin()),
+                           std::make_move_iterator(put.callbacks.end()));
+            put.callbacks.clear();
         }
     }
 
@@ -862,6 +877,8 @@ struct Dht::Search
         announce.clear();
         callbacks.clear();
         listeners.clear();
+        // Destroying per-node caches reports expirations to the search cache.
+        cache.removeAllListeners();
         nodes.clear();
         nextSearchStep.reset();
         cache.clear();

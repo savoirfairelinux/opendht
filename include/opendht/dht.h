@@ -76,7 +76,8 @@ public:
     /**
      * Performs final operations before quitting.
      */
-    void shutdown(ShutdownCallback cb, bool stop = false) override;
+    void shutdown(ShutdownCallback cb, bool force = false) override;
+    void stop() override;
 
     /**
      * Returns true if the node is running (have access to an open socket).
