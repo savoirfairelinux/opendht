@@ -1442,12 +1442,10 @@ void
 DhtProxyClient::setPushNotificationToken([[maybe_unused]] const std::string& token)
 {
 #ifdef OPENDHT_PUSH_NOTIFICATIONS
-    // The caller sets platform and topic before the token. Publish a single coherent route.
     std::lock_guard lock(searchLock_);
-    if (deviceKey_ == token && !pushMetadataChanged_)
+    if (deviceKey_ == token)
         return;
     deviceKey_ = token;
-    pushMetadataChanged_ = false;
     if (getStatus() != NodeStatus::Connected)
         return;
     if (logger_)

@@ -53,8 +53,6 @@ public:
     {
 #ifdef OPENDHT_PUSH_NOTIFICATIONS
         std::lock_guard lock(searchLock_);
-        if (notificationTopic_ != topic)
-            pushMetadataChanged_ = true;
         notificationTopic_ = topic;
 #else
         (void) topic;
@@ -65,8 +63,6 @@ public:
     {
 #ifdef OPENDHT_PUSH_NOTIFICATIONS
         std::lock_guard lock(searchLock_);
-        if (platform_ != platform)
-            pushMetadataChanged_ = true;
         platform_ = platform;
 #else
         (void) platform;
@@ -368,7 +364,6 @@ private:
     void cancelAllListeners();
 
     std::atomic_bool isDestroying_ {false};
-    bool pushMetadataChanged_ {false};
 
     std::string proxyUrl_;
     dht::crypto::Identity clientIdentity_;
