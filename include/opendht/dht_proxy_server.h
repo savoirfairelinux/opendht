@@ -157,11 +157,15 @@ public:
 
 private:
     class ConnectionListener;
+    struct ResponseContext;
     struct RestRouterTraitsTls;
     struct RestRouterTraits;
 
     template<typename HttpResponse>
     static HttpResponse initHttpResponse(HttpResponse response);
+    static DoneCallbackSimple putResponse(restinio::request_handle_t request,
+                                          Sp<Value> value,
+                                          const std::shared_ptr<ResponseContext>& context);
     static restinio::request_handling_status_t serverError(restinio::request_t& request);
 
     template<typename ServerSettings>
@@ -373,6 +377,7 @@ private:
     void loadState(Is& is, size_t size);
 
     std::shared_ptr<asio::io_context> ioContext_;
+    std::shared_ptr<ResponseContext> responseContext_;
     std::shared_ptr<DhtRunner> dht_;
     Json::StreamWriterBuilder jsonBuilder_;
     Json::CharReaderBuilder jsonReaderBuilder_;
