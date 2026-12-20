@@ -2055,17 +2055,30 @@ DhtProxyTester::testPushPing()
     ping["ping_id"] = std::string(65, 'x');
     postJson(*serverProxy, url, ping, 400);
     ping.removeMember("ping_id");
-    ping["platform"] = "android";
     postJson(*serverProxy, url, ping, 202);
     std::unique_lock lock(mutex);
     CPPUNIT_ASSERT(cv.wait_for(lock, 5s, [&] { return notifications.size() >= 2; }));
-    const auto& legacy = notifications[1]["data"];
+    CPPUNIT_ASSERT_EQUAL(GORUSH_PLATFORM_HUAWEI, notifications[1]["platform"].asInt());
+    Json::Value legacy;
+    std::istringstream(notifications[1]["huawei_data"].asString()) >> legacy;
     CPPUNIT_ASSERT(legacy["pong"].asBool());
     CPPUNIT_ASSERT(!legacy.isMember("ping_id"));
 }
 
 void
 DhtProxyTester::testPermanentPutPushRefresh()
+{
+    checkPermanentPutRenewal("old-token");
+}
+
+void
+DhtProxyTester::testPermanentPutLateToken()
+{
+    checkPermanentPutRenewal({});
+}
+
+void
+DhtProxyTester::checkPermanentPutRenewal(const std::string& initialToken)
 {
     std::promise<Json::Value> received;
     auto renewal = received.get_future();
@@ -2074,6 +2087,7 @@ DhtProxyTester::testPermanentPutPushRefresh()
     dht::ProxyServerConfig config;
     config.port = 1024 + (std::rand() % (65535 - 1024));
     config.pushServer = "127.0.0.1:" + std::to_string(pushPort);
+    config.bundleId = "cx.ring";
     config.persistStatePath = "proxy-refresh-" + dht::InfoHash::getRandom().toString();
     serverProxy = std::make_unique<dht::DhtProxyServer>(nodeProxy, config);
     const auto key = dht::InfoHash::get("permanent-refresh");
@@ -2081,24 +2095,22 @@ DhtProxyTester::testPermanentPutPushRefresh()
     dht::Value value {"persistent"};
     value.id = 42;
     auto put = value.toJson();
-    auto& destination = put["permanent"];
-    destination["key"] = "old-token";
-    destination["client_id"] = "old-device";
-    destination["session_id"] = "old-session";
-    destination["platform"] = "android";
-    destination["topic"] = "old-topic";
+    Json::Value destination;
+    destination["key"] = initialToken;
+    destination["client_id"] = "device";
+    destination["session_id"] = "session";
+    destination["platform"] = "huawei";
+    destination["topic"] = "";
+    put["permanent"] = initialToken.empty() ? Json::Value(true) : destination;
     postJson(*serverProxy, url, put, 200);
 
+    // Same value, device, session and provider. Only the token changes.
     destination["key"] = "new-token";
-    destination["client_id"] = "new-device";
-    destination["session_id"] = "new-session";
-    destination["platform"] = "huawei";
-    destination["topic"] = "new-topic";
+    put["permanent"] = destination;
     postJson(*serverProxy, url, put, 200);
 
     // An id-less retry of the same content must refresh the same lease too.
     put.removeMember("id");
-    destination["topic"] = "refreshed-topic";
     auto refreshed = postJson(*serverProxy, url, put, 200);
     CPPUNIT_ASSERT_EQUAL(std::string("42"), refreshed["id"].asString());
     serverProxy.reset();
@@ -2137,11 +2149,11 @@ DhtProxyTester::testPermanentPutPushRefresh()
     CPPUNIT_ASSERT_EQUAL(std::string("normal"), notification["priority"].asString());
     Json::Value data;
     std::istringstream(notification["huawei_data"].asString()) >> data;
-    CPPUNIT_ASSERT_EQUAL(std::string("new-device"), data["to"].asString());
-    CPPUNIT_ASSERT_EQUAL(std::string("new-session"), data["s"].asString());
+    CPPUNIT_ASSERT_EQUAL(std::string("device"), data["to"].asString());
+    CPPUNIT_ASSERT_EQUAL(std::string("session"), data["s"].asString());
     CPPUNIT_ASSERT_EQUAL(std::string("42"), data["vid"].asString());
     CPPUNIT_ASSERT_EQUAL(key.toString(), data["timeout"].asString());
-    CPPUNIT_ASSERT_EQUAL(std::string("refreshed-topic"), savedTopic);
+    CPPUNIT_ASSERT_EQUAL(config.bundleId, savedTopic);
 }
 #endif
 
