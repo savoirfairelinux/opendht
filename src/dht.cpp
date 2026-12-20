@@ -1371,9 +1371,10 @@ bool
 Dht::cancelPut(const InfoHash& id, const Value::Id& vid)
 {
     bool canceled {false};
+    std::vector<DoneCallback> pending;
     auto sr_cancel_put = [&](std::map<InfoHash, Sp<Search>>& srs) {
         auto srp = srs.find(id);
-        return (srp != srs.end()) ? srp->second->cancelPut(vid) : false;
+        return (srp != srs.end()) ? srp->second->cancelPut(vid, pending) : false;
     };
     canceled |= sr_cancel_put(dht4.searches);
     canceled |= sr_cancel_put(dht6.searches);
@@ -1384,6 +1385,9 @@ Dht::cancelPut(const InfoHash& id, const Value::Id& vid)
                 storageRemoved(id, st->second, {value}, value->size());
         }
     }
+    // A completion callback may start a new PUT for the same key and value ID.
+    for (auto& cb : pending)
+        cb(false, {});
     return canceled;
 }
 
