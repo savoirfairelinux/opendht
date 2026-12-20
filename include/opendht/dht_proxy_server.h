@@ -49,6 +49,8 @@ struct OPENDHT_PUBLIC ProxyServerConfig
     std::string persistStatePath {};
     dht::crypto::Identity identity {};
     std::string bundleId {};
+    /** SHA-256 of the Android push client ID to audit. Zero disables tracing. */
+    h256 pushAuditClient {};
 };
 
 /**
