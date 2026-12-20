@@ -11,6 +11,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <functional>
+#include <future>
 #include <map>
 #include <sstream>
 #include <thread>
@@ -173,6 +174,25 @@ private:
 // gorush "platform" values used by the proxy server.
 constexpr int GORUSH_PLATFORM_IOS = 1;
 constexpr int GORUSH_PLATFORM_ANDROID = 2;
+constexpr int GORUSH_PLATFORM_HUAWEI = 3;
+
+Json::Value
+postJson(dht::DhtProxyServer& server, const std::string& url, const Json::Value& body, unsigned expectedStatus)
+{
+    auto result = std::make_shared<std::promise<std::pair<unsigned, Json::Value>>>();
+    auto response = result->get_future();
+    auto request = std::make_shared<dht::http::Request>(server.io_context(),
+                                                        url,
+                                                        body,
+                                                        [result](Json::Value value, const dht::http::Response& r) {
+                                                            result->set_value({r.status_code, std::move(value)});
+                                                        });
+    request->send();
+    CPPUNIT_ASSERT_MESSAGE("Missing HTTP response", response.wait_for(5s) == std::future_status::ready);
+    auto [status, json] = response.get();
+    CPPUNIT_ASSERT_EQUAL(expectedStatus, status);
+    return json;
+}
 #endif
 } // namespace
 
@@ -628,6 +648,58 @@ DhtProxyTester::testResubscribeGetValues()
     CPPUNIT_ASSERT_EQUAL((size_t) 1u, values.size());
     CPPUNIT_ASSERT(firstVal_data == values.front()->data);
 }
+
+#ifdef OPENDHT_PUSH_NOTIFICATIONS
+void
+DhtProxyTester::testPushPing()
+{
+    Json::Value ping;
+    ping["key"] = "hms-test-token";
+    ping["client_id"] = "test-device";
+    ping["platform"] = "huawei";
+    ping["ping_id"] = "test-ping";
+    postJson(*serverProxy, clientConfig.proxy_server + "/node/pingPush", ping, 503);
+
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::vector<Json::Value> notifications;
+    PushGateway gateway([&](const Json::Value& notification) {
+        std::lock_guard lock(mutex);
+        notifications.push_back(notification);
+        cv.notify_all();
+    });
+    dht::ProxyServerConfig config;
+    config.port = availableProxyPort();
+    config.pushServer = gateway.address();
+    serverProxy = std::make_unique<dht::DhtProxyServer>(nodeProxy, config);
+    const auto url = "http://127.0.0.1:" + std::to_string(config.port) + "/node/pingPush";
+    postJson(*serverProxy, url, ping, 202);
+    {
+        std::unique_lock lock(mutex);
+        CPPUNIT_ASSERT(cv.wait_for(lock, 5s, [&] { return !notifications.empty(); }));
+        const auto& notification = notifications.front();
+        CPPUNIT_ASSERT_EQUAL(GORUSH_PLATFORM_HUAWEI, notification["platform"].asInt());
+        CPPUNIT_ASSERT_EQUAL(std::string("high"), notification["priority"].asString());
+        Json::Value data;
+        std::istringstream(notification["huawei_data"].asString()) >> data;
+        CPPUNIT_ASSERT(data["pong"].asBool());
+        CPPUNIT_ASSERT_EQUAL(std::string("test-device"), data["to"].asString());
+        CPPUNIT_ASSERT_EQUAL(std::string("test-ping"), data["ping_id"].asString());
+    }
+
+    ping["ping_id"] = std::string(65, 'x');
+    postJson(*serverProxy, url, ping, 400);
+    ping.removeMember("ping_id");
+    postJson(*serverProxy, url, ping, 202);
+    std::unique_lock lock(mutex);
+    CPPUNIT_ASSERT(cv.wait_for(lock, 5s, [&] { return notifications.size() >= 2; }));
+    CPPUNIT_ASSERT_EQUAL(GORUSH_PLATFORM_HUAWEI, notifications[1]["platform"].asInt());
+    Json::Value legacy;
+    std::istringstream(notifications[1]["huawei_data"].asString()) >> legacy;
+    CPPUNIT_ASSERT(legacy["pong"].asBool());
+    CPPUNIT_ASSERT(!legacy.isMember("ping_id"));
+}
+#endif
 
 void
 DhtProxyTester::testPushNotification()
@@ -2019,7 +2091,9 @@ DhtProxyTester::testPushAudit()
     PushGateway gateway(
         [capture](const Json::Value& notification) {
             std::lock_guard lk(capture->mutex);
-            capture->pushes[notification["data"]["key"].asString()] = notification;
+            const auto& data = notification["data"];
+            capture->pushes[data.isMember("ping_id") ? data["ping_id"].asString() : data["key"].asString()]
+                = notification;
             capture->cv.notify_all();
         },
         "503 Service Unavailable");
@@ -2060,21 +2134,38 @@ DhtProxyTester::testPushAudit()
     CPPUNIT_ASSERT_EQUAL(std::string("high"), call["android"]["priority"].asString());
     CPPUNIT_ASSERT_EQUAL(std::string("normal"), normal["android"]["priority"].asString());
 
+    // Dispatch succeeds even though this gateway will later return HTTP 503.
+    Json::Value ping;
+    ping["key"] = clientConfig.push_token;
+    ping["client_id"] = "audit-selected";
+    ping["platform"] = "android";
+    ping["ping_id"] = "private-probe";
+    postJson(*serverProxy, clientConfig.proxy_server + "/node/pingPush", ping, 202);
+
     std::unique_lock lk(capture->mutex);
-    CPPUNIT_ASSERT(capture->cv.wait_for(lk, 5s, [&] { return capture->audit.size() >= 4; }));
-    CPPUNIT_ASSERT_EQUAL(size_t(4), capture->audit.size());
-    std::string callTrace;
+    CPPUNIT_ASSERT(capture->cv.wait_for(lk, 5s, [&] { return capture->audit.size() >= 6; }));
+    CPPUNIT_ASSERT_EQUAL(size_t(6), capture->audit.size());
+    const auto& pong = capture->pushes.at("private-probe");
+    const auto pingAuditId = pong["notif_id"].asString();
+    CPPUNIT_ASSERT(!pingAuditId.empty() && pingAuditId != id && pingAuditId != "private-probe");
+    CPPUNIT_ASSERT(pong["data"]["pong"].asBool());
+    CPPUNIT_ASSERT(!pong["data"].isMember("notif_id"));
+    std::string callTrace, pingTrace;
     for (const auto& line : capture->audit) {
         CPPUNIT_ASSERT(line.find("private-") == std::string::npos);
         CPPUNIT_ASSERT(line.find("audit-selected") == std::string::npos);
         CPPUNIT_ASSERT(line.find(call["data"]["key"].asString()) == std::string::npos);
         if (line.find("notif_id=" + id) != std::string::npos)
             callTrace += line + '\n';
+        if (line.find("notif_id=" + pingAuditId) != std::string::npos)
+            pingTrace += line + '\n';
     }
     CPPUNIT_ASSERT(callTrace.find("stage=proxy_attempt") != std::string::npos);
     CPPUNIT_ASSERT(callTrace.find("kind=call") != std::string::npos);
     CPPUNIT_ASSERT(callTrace.find("priority=high") != std::string::npos);
     CPPUNIT_ASSERT(callTrace.find("stage=proxy_http status=503") != std::string::npos);
+    CPPUNIT_ASSERT(pingTrace.find("kind=ping") != std::string::npos);
+    CPPUNIT_ASSERT(pingTrace.find("stage=proxy_http status=503") != std::string::npos);
 #endif
 }
 
