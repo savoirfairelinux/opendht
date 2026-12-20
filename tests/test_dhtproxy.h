@@ -20,6 +20,9 @@ class DhtProxyTester : public CppUnit::TestFixture
     CPPUNIT_TEST(testPushListenValueEdit);
     CPPUNIT_TEST(testResubscribeGetValues);
     CPPUNIT_TEST(testPushNotification);
+#ifdef OPENDHT_PUSH_NOTIFICATIONS
+    CPPUNIT_TEST(testPushPing);
+#endif
     CPPUNIT_TEST(testProxyServerClientFullChain);
     CPPUNIT_TEST(testPutGet40KChars);
     CPPUNIT_TEST(testFuzzy);
@@ -71,6 +74,9 @@ public:
      * Test push notification mechanism and OpValueCache
      */
     void testPushNotification();
+#ifdef OPENDHT_PUSH_NOTIFICATIONS
+    void testPushPing();
+#endif
     /**
      * Test end-to-end chain through proxy server and proxy client
      */
