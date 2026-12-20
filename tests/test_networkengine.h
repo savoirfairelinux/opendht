@@ -30,6 +30,8 @@ class NetworkEngineTester : public CppUnit::TestFixture
     CPPUNIT_TEST(testGetRequestReuse);
     CPPUNIT_TEST(testFilteredProjectionDoesNotWaitForUnrelatedPeer);
     CPPUNIT_TEST(testFindNodeRequestReuse);
+    CPPUNIT_TEST(testGetAndQueryReleaseCallbacksOnEarlyStop);
+    CPPUNIT_TEST(testGetAndQueryKeepCallbacksUntilBothSearchesFinish);
 #endif
     CPPUNIT_TEST_SUITE_END();
 
@@ -57,6 +59,8 @@ public:
     void testGetRequestReuse();
     void testFilteredProjectionDoesNotWaitForUnrelatedPeer();
     void testFindNodeRequestReuse();
+    void testGetAndQueryReleaseCallbacksOnEarlyStop();
+    void testGetAndQueryKeepCallbacksUntilBothSearchesFinish();
 #endif
 };
 

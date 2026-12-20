@@ -786,6 +786,109 @@ NetworkEngineTester::testListenStoppedByCachedValue()
 }
 
 void
+NetworkEngineTester::testGetAndQueryReleaseCallbacksOnEarlyStop()
+{
+    for (bool projected : {false, true}) {
+        unsigned resultCalls = 0, doneCalls = 0;
+        bool success = false;
+        auto resultCapture = std::make_shared<int>();
+        auto doneCapture = std::make_shared<int>();
+        std::weak_ptr<int> resultLifetime = resultCapture;
+        std::weak_ptr<int> doneLifetime = doneCapture;
+        auto result = [&, capture = std::move(resultCapture)](const auto&) {
+            ++*capture;
+            ++resultCalls;
+            return false;
+        };
+        auto done = [&, capture = std::move(doneCapture)](bool ok) {
+            ++*capture;
+            ++doneCalls;
+            success = ok;
+        };
+
+        Dht node(std::make_unique<TestDatagramSocket>(), Config {});
+        auto key = InfoHash::get("early-stop-callback-lifetime");
+        node.put(key, Value {"local"});
+        if (projected)
+            node.query(key, std::move(result), std::move(done), Query {Select {}.field(Value::Field::Id)});
+        else
+            node.get(key, GetCallback {std::move(result)}, std::move(done));
+
+        CPPUNIT_ASSERT_EQUAL(1u, resultCalls);
+        CPPUNIT_ASSERT_EQUAL(1u, doneCalls);
+        CPPUNIT_ASSERT(success);
+        CPPUNIT_ASSERT(resultLifetime.expired());
+        CPPUNIT_ASSERT(doneLifetime.expired());
+        node.shutdown({}, true);
+        CPPUNIT_ASSERT_EQUAL(1u, doneCalls);
+    }
+}
+
+void
+NetworkEngineTester::testGetAndQueryKeepCallbacksUntilBothSearchesFinish()
+{
+    for (bool projected : {false, true}) {
+        unsigned resultCalls = 0, doneCalls = 0;
+        bool success = false, releasedBeforeDone = false;
+        auto resultCapture = std::make_shared<int>();
+        auto doneCapture = std::make_shared<int>();
+        std::weak_ptr<int> resultLifetime = resultCapture;
+        std::weak_ptr<int> doneLifetime = doneCapture;
+        auto result = [&, capture = std::move(resultCapture)](const auto&) {
+            ++*capture;
+            ++resultCalls;
+            return true;
+        };
+        auto done = [&, capture = std::move(doneCapture)](bool ok, const std::vector<Sp<Node>>&) {
+            ++*capture;
+            ++doneCalls;
+            success = ok;
+            releasedBeforeDone = resultLifetime.expired();
+        };
+
+        Dht node(std::make_unique<TestDatagramSocket>(true), Config {});
+        auto key = InfoHash::get("dual-stack-callback-lifetime");
+        if (projected)
+            node.query(key, std::move(result), std::move(done), Query {Select {}.field(Value::Field::Id)});
+        else
+            node.get(key, GetCallback {std::move(result)}, std::move(done));
+
+        // Retain copies of the search wrappers, as other search bookkeeping can.
+        auto get4 = node.searches(AF_INET).at(key)->callbacks.begin()->second;
+        auto get6 = node.searches(AF_INET6).at(key)->callbacks.begin()->second;
+        get4.done_cb(false, {});
+        CPPUNIT_ASSERT(!resultLifetime.expired());
+        CPPUNIT_ASSERT(!doneLifetime.expired());
+        CPPUNIT_ASSERT_EQUAL(0u, doneCalls);
+
+        auto value = std::make_shared<Value>("remote");
+        value->id = 42;
+        if (projected)
+            CPPUNIT_ASSERT(get6.query_cb({std::make_shared<FieldValueIndex>(*value, get6.query->select)}));
+        else
+            CPPUNIT_ASSERT(get6.get_cb({value}));
+        CPPUNIT_ASSERT_EQUAL(1u, resultCalls);
+        CPPUNIT_ASSERT_EQUAL(0u, doneCalls);
+
+        get6.done_cb(true, {});
+        CPPUNIT_ASSERT_EQUAL(1u, doneCalls);
+        CPPUNIT_ASSERT(success);
+        CPPUNIT_ASSERT(releasedBeforeDone);
+        CPPUNIT_ASSERT(doneLifetime.expired());
+
+        auto lateValue = std::make_shared<Value>("late");
+        lateValue->id = 43;
+        if (projected)
+            CPPUNIT_ASSERT(!get6.query_cb({std::make_shared<FieldValueIndex>(*lateValue, get6.query->select)}));
+        else
+            CPPUNIT_ASSERT(!get6.get_cb({lateValue}));
+        CPPUNIT_ASSERT_EQUAL(1u, resultCalls);
+        node.shutdown({}, true);
+        CPPUNIT_ASSERT_EQUAL(1u, doneCalls);
+    }
+}
+
+void
 NetworkEngineTester::testGetRequestReuse()
 {
     struct ReuseCase
