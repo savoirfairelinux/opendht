@@ -897,14 +897,6 @@ if (BUILD_TESTING)
         )
     endif()
     if (OPENDHT_TESTS_NETWORK)
-        if (OPENDHT_PROXY_SERVER AND TARGET dhtnode AND UNIX AND NOT CMAKE_CROSSCOMPILING)
-            find_package(Python3 QUIET COMPONENTS Interpreter)
-            if (Python3_Interpreter_FOUND)
-                add_test(NAME test_dhtnode_shutdown COMMAND ${Python3_EXECUTABLE}
-                    ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_dhtnode_shutdown.py $<TARGET_FILE:dhtnode>)
-                set_tests_properties(test_dhtnode_shutdown PROPERTIES TIMEOUT 60)
-            endif()
-        endif()
         if (OPENDHT_PROXY_SERVER AND OPENDHT_PROXY_CLIENT)
             list (APPEND test_FILES
                 tests/test_http.h

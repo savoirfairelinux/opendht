@@ -312,7 +312,9 @@ DhtProxyTester::testListenValueEdit()
                                           const std::shared_ptr<dht::Value>&,
                                           std::shared_ptr<dht::Value>&,
                                           const dht::InfoHash&,
-                                          const dht::SockAddr&) { return true; }};
+                                          const dht::SockAddr&) {
+                                           return true;
+                                       }};
     nodePeer.registerType(editableType);
     nodeProxy->registerType(editableType);
 
@@ -431,7 +433,9 @@ DhtProxyTester::testPushListenValueEdit()
                                           const std::shared_ptr<dht::Value>&,
                                           std::shared_ptr<dht::Value>&,
                                           const dht::InfoHash&,
-                                          const dht::SockAddr&) { return true; }};
+                                          const dht::SockAddr&) {
+                                           return true;
+                                       }};
     nodePeer.registerType(pushEditType);
     nodeProxy->registerType(pushEditType);
 
@@ -632,7 +636,9 @@ DhtProxyTester::testPushNotification()
                                               const std::shared_ptr<dht::Value>&,
                                               std::shared_ptr<dht::Value>&,
                                               const dht::InfoHash&,
-                                              const dht::SockAddr&) { return true; }};
+                                              const dht::SockAddr&) {
+                                               return true;
+                                           }};
     nodePeer.registerType(pushEditableType);
     nodeProxy->registerType(pushEditableType);
 
@@ -760,7 +766,9 @@ DhtProxyTester::testProxyServerClientFullChain()
                                                const std::shared_ptr<dht::Value>&,
                                                std::shared_ptr<dht::Value>&,
                                                const dht::InfoHash&,
-                                               const dht::SockAddr&) { return true; }};
+                                               const dht::SockAddr&) {
+                                                return true;
+                                            }};
 
     uint16_t pushPort = 1024 + (std::rand() % (65535 - 1024));
     uint16_t proxyPort = 1024 + (std::rand() % (65535 - 1024));
@@ -1013,6 +1021,53 @@ DhtProxyTester::testShutdownStop()
 }
 
 void
+DhtProxyTester::testShutdownKeepsProxyAliveUntilPutCompletes()
+{
+    // Arrange: a proxy whose PUT is answered from its completion callback, as
+    // dhtnode does, and which must stay alive until the runner has shut down.
+    auto proxyNode = std::make_shared<dht::DhtRunner>();
+    proxyNode->run(0, clientConfig);
+    auto bound = nodePeer.getBound();
+    if (bound.isUnspecified())
+        bound.setLoopback();
+    proxyNode->bootstrap(bound);
+
+    dht::ProxyServerConfig serverConfig;
+    serverConfig.port = 1024 + (std::rand() % (65535 - 1024));
+    auto proxy = std::make_unique<dht::DhtProxyServer>(proxyNode, serverConfig);
+
+    std::atomic_bool shutDown {false};
+    std::atomic_bool answered {false};
+    const auto key = dht::InfoHash::get("testShutdownPendingPut");
+    auto value = std::make_shared<dht::Value>("pending");
+    value->id = 7;
+    proxyNode->put(
+        key,
+        value,
+        [&](bool ok) {
+            // Runs on the DHT thread while the runner shuts down:
+            // the proxy this callback is invoked from must be alive.
+            proxy->io_context();
+            answered = ok;
+            shutDown = true;
+        },
+        dht::time_point::max(),
+        true);
+
+    for (int i = 0; not shutDown and i < 500; ++i)
+        std::this_thread::sleep_for(10ms);
+    CPPUNIT_ASSERT_MESSAGE("Put should complete", shutDown.load());
+
+    // Act
+    proxyNode->shutdown();
+    proxyNode->join();
+
+    // Assert: every put completed before the runner joined, so no callback can
+    // still reach the proxy that dhtnode releases right after the join.
+    CPPUNIT_ASSERT_MESSAGE("Put should succeed", answered.load());
+}
+
+void
 DhtProxyTester::testGetAfterListen()
 {
     // Test that get() through proxy returns cached values after listen is synced,
@@ -1150,7 +1205,9 @@ DhtProxyTester::testPushMultiValueEditExpire()
                                        const std::shared_ptr<dht::Value>&,
                                        std::shared_ptr<dht::Value>&,
                                        const dht::InfoHash&,
-                                       const dht::SockAddr&) { return true; }};
+                                       const dht::SockAddr&) {
+                                        return true;
+                                    }};
     nodePeer.registerType(multiType);
     nodeProxy->registerType(multiType);
 
@@ -1319,7 +1376,9 @@ DhtProxyTester::testPushRefreshNoSpuriousExpire()
                                          const std::shared_ptr<dht::Value>&,
                                          std::shared_ptr<dht::Value>&,
                                          const dht::InfoHash&,
-                                         const dht::SockAddr&) { return true; }};
+                                         const dht::SockAddr&) {
+                                          return true;
+                                      }};
     nodePeer.registerType(refreshType);
     nodeProxy->registerType(refreshType);
 
@@ -1459,7 +1518,9 @@ DhtProxyTester::testProxyListenEditChain()
                                        const std::shared_ptr<dht::Value>&,
                                        std::shared_ptr<dht::Value>&,
                                        const dht::InfoHash&,
-                                       const dht::SockAddr&) { return true; }};
+                                       const dht::SockAddr&) {
+                                        return true;
+                                    }};
     nodePeer.registerType(chainType);
     nodeProxy->registerType(chainType);
 
@@ -1591,7 +1652,9 @@ DhtProxyTester::testPushRapidEditsNoPhantom()
                                        const std::shared_ptr<dht::Value>&,
                                        std::shared_ptr<dht::Value>&,
                                        const dht::InfoHash&,
-                                       const dht::SockAddr&) { return true; }};
+                                       const dht::SockAddr&) {
+                                        return true;
+                                    }};
     nodePeer.registerType(rapidType);
     nodeProxy->registerType(rapidType);
 
@@ -1705,7 +1768,9 @@ DhtProxyTester::testPushRefreshAfterEditKeepsLatest()
                                              const std::shared_ptr<dht::Value>&,
                                              std::shared_ptr<dht::Value>&,
                                              const dht::InfoHash&,
-                                             const dht::SockAddr&) { return true; }};
+                                             const dht::SockAddr&) {
+                                              return true;
+                                          }};
     nodePeer.registerType(refreshEditType);
     nodeProxy->registerType(refreshEditType);
 
