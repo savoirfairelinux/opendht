@@ -17,6 +17,7 @@
 #include <map>
 #include <functional>
 #include <memory>
+#include <utility>
 
 #ifdef _WIN32
 #include <iso646.h>
@@ -131,7 +132,7 @@ public:
                      Value::Filter&& f = {},
                      Where&& w = {}) override
     {
-        get(key, cb, bindDoneCb(donecb), std::forward<Value::Filter>(f), std::forward<Where>(w));
+        get(key, std::move(cb), bindDoneCb(std::move(donecb)), std::move(f), std::move(w));
     }
     virtual void get(const InfoHash& key,
                      GetCallbackSimple cb,
@@ -139,7 +140,7 @@ public:
                      Value::Filter&& f = {},
                      Where&& w = {}) override
     {
-        get(key, bindGetCb(cb), donecb, std::forward<Value::Filter>(f), std::forward<Where>(w));
+        get(key, bindGetCb(std::move(cb)), std::move(donecb), std::move(f), std::move(w));
     }
     virtual void get(const InfoHash& key,
                      GetCallbackSimple cb,
@@ -147,7 +148,7 @@ public:
                      Value::Filter&& f = {},
                      Where&& w = {}) override
     {
-        get(key, bindGetCb(cb), bindDoneCb(donecb), std::forward<Value::Filter>(f), std::forward<Where>(w));
+        get(key, bindGetCb(std::move(cb)), bindDoneCb(std::move(donecb)), std::move(f), std::move(w));
     }
     /**
      * Similar to Dht::get, but sends a Query to filter data remotely.
@@ -162,7 +163,7 @@ public:
     virtual void query(const InfoHash& key, QueryCallback cb, DoneCallback done_cb = {}, Query&& q = {}) override;
     virtual void query(const InfoHash& key, QueryCallback cb, DoneCallbackSimple done_cb = {}, Query&& q = {}) override
     {
-        query(key, cb, bindDoneCb(done_cb), std::forward<Query>(q));
+        query(key, std::move(cb), bindDoneCb(std::move(done_cb)), std::move(q));
     }
 
     /**

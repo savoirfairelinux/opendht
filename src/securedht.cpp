@@ -307,9 +307,9 @@ SecureDht::getCallbackFilter(const ValueCallback& cb, Value::Filter&& filter)
 }
 
 GetCallback
-SecureDht::getCallbackFilter(const GetCallback& cb, Value::Filter&& filter)
+SecureDht::getCallbackFilter(GetCallback cb, Value::Filter&& filter)
 {
-    return [this, cb, filter = std::move(filter)](const std::vector<Sp<Value>>& values) {
+    return [this, cb = std::move(cb), filter = std::move(filter)](const std::vector<Sp<Value>>& values) {
         std::vector<Sp<Value>> tmpvals {};
         if (not filter)
             tmpvals.reserve(values.size());
@@ -327,7 +327,7 @@ SecureDht::getCallbackFilter(const GetCallback& cb, Value::Filter&& filter)
 void
 SecureDht::get(const InfoHash& id, GetCallback cb, DoneCallback donecb, Value::Filter&& f, Where&& w)
 {
-    dht_->get(id, getCallbackFilter(cb, std::forward<Value::Filter>(f)), donecb, {}, std::forward<Where>(w));
+    dht_->get(id, getCallbackFilter(std::move(cb), std::move(f)), std::move(donecb), {}, std::move(w));
 }
 
 size_t
