@@ -44,6 +44,7 @@ struct Dht::Get
 struct Dht::Announce
 {
     bool permanent;
+    bool completed {false}; // announced: its callbacks were already run
     Sp<Value> value;
     time_point created;
     std::vector<DoneCallback> callbacks;
@@ -703,7 +704,7 @@ struct Dht::Search
             return a.value->id == value->id;
         });
         if (a_sr == announce.end()) {
-            auto& a = announce.emplace_back(Announce {permanent, value, created, {}});
+            auto& a = announce.emplace_back(Announce {permanent, false, value, created, {}});
             if (callback)
                 a.callbacks.emplace_back(std::move(callback));
             for (auto& n : nodes) {
@@ -723,6 +724,7 @@ struct Dht::Search
                 for (auto& cb : a_sr->callbacks)
                     cb(false, {});
                 a_sr->callbacks.clear();
+                a_sr->completed = false;
                 if (callback)
                     a_sr->callbacks.emplace_back(std::move(callback));
             } else if (isAnnounced(value->id)) {
@@ -830,25 +832,35 @@ struct Dht::Search
      */
     void checkAnnounced(Value::Id vid = Value::INVALID_ID)
     {
-        auto announced = std::partition(announce.begin(), announce.end(), [this, &vid](Announce& a) {
+        std::vector<Value::Id> cleared;
+        auto announced = std::partition(announce.begin(), announce.end(), [&](Announce& a) {
             if (vid != Value::INVALID_ID and (!a.value || a.value->id != vid))
                 return true;
-            if (isAnnounced(a.value->id)) {
+            if (a.completed)
+                return true;
+            if (a.value and isAnnounced(a.value->id)) {
                 if (!a.callbacks.empty()) {
-                    const auto& nodes = getNodes();
-                    for (auto& cb : a.callbacks)
-                        cb(true, nodes);
-                    a.callbacks.clear();
+                    // moved out and flagged before being called: a callback may
+                    // cancel this announcement, or check it again, which would
+                    // erase the vector these callbacks live in
+                    auto callbacks = std::move(a.callbacks);
+                    a.completed = true;
+                    const auto callbacks_nodes = getNodes();
+                    for (auto& cb : callbacks)
+                        cb(true, callbacks_nodes);
                 }
-                if (not a.permanent)
+                if (not a.permanent) {
+                    cleared.push_back(a.value->id);
                     return false;
+                }
             }
             return true;
         });
-        // remove acked for cleared annouces
-        for (auto it = announced; it != announce.end(); ++it) {
+        // remove acked for cleared annouces; the value ids are copied because
+        // the callbacks above may have already added or removed announcements
+        for (auto value_id : cleared) {
             for (auto& n : nodes) {
-                auto ackIt = n->acked.find(it->value->id);
+                auto ackIt = n->acked.find(value_id);
                 if (ackIt != n->acked.end()) {
                     if (ackIt->second.req)
                         ackIt->second.req->cancel();
@@ -856,6 +868,10 @@ struct Dht::Search
                 }
             }
         }
+        // a callback may already have erased the announcements, including the
+        // one this call is running for: its iterator would then dangle
+        if (announce.end() - announced <= 0)
+            return;
         announce.erase(announced, announce.end());
     }
 

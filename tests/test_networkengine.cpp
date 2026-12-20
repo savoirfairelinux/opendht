@@ -667,6 +667,134 @@ NetworkEngineTester::testUnauthorizedListenFlushClearsListenState()
     CPPUNIT_ASSERT(!listenStatusIt->second.refresh);
 }
 
+namespace {
+
+void
+addSyncedNode(Dht& dht, Dht::Search& sr, const char* addr, uint16_t port)
+{
+    sr.nodes.emplace_back(std::make_unique<Dht::SearchNode>(
+        std::make_shared<Node>(InfoHash::getRandom(dht.rd), makeIPv4(addr, port), dht.rd, false)));
+    sr.nodes.back()->token = Blob {0x10, 0x11, 0x12};
+    sr.nodes.back()->last_get_reply = dht.scheduler.time();
+}
+
+void
+announceOnSearch(Dht& dht, Dht::Search& sr, const Sp<Value>& value, std::vector<bool>& results)
+{
+    sr.put(
+        value,
+        [&results](bool ok, const std::vector<Sp<Node>>&) { results.push_back(ok); },
+        dht.scheduler.time(),
+        false);
+}
+
+Sp<Dht::Search>
+makeSearch(Dht& dht, sa_family_t af, const InfoHash& key)
+{
+    auto sr = std::make_shared<Dht::Search>();
+    sr->id = key;
+    sr->af = af;
+    dht.searches(af).emplace(key, sr);
+    return sr;
+}
+
+} // namespace
+
+void
+NetworkEngineTester::testAnnouncedPutCanCancelItself()
+{
+    std::vector<bool> results;
+    std::vector<std::string> steps;
+    Config config {};
+    config.max_req_per_sec = -1;
+    config.max_peer_req_per_sec = -1;
+
+    auto rd = std::make_unique<std::mt19937_64>(5);
+    Dht localDht(std::make_unique<TestDatagramSocket>(), config, {}, std::move(rd));
+
+    const auto key = InfoHash::get("cancel-put");
+    auto value = std::make_shared<Value>("announced");
+    value->id = 42;
+
+    std::weak_ptr<Dht::Search> weakSearch;
+    localDht.put(
+        key,
+        value,
+        [&](bool ok) {
+            results.push_back(ok);
+            steps.push_back("put done");
+            // Reached from the network request that announces the value: the
+            // search must outlive the callback that cancels it.
+            if (weakSearch.expired())
+                steps.push_back("search gone");
+            else if (ok and localDht.cancelPut(key, value->id)) {
+                // The cancelled announcement already yielded its callbacks:
+                // checking again, before their vector is erased, must be safe.
+                steps.push_back("cancelled");
+                weakSearch.lock()->checkAnnounced(value->id);
+                steps.push_back("checked");
+            }
+        },
+        time_point::max(),
+        true);
+
+    {
+        auto& sr = localDht.searches(AF_INET).at(key);
+        weakSearch = sr;
+        addSyncedNode(localDht, *sr, "127.0.0.2", 5005);
+        for (auto& n : sr->nodes)
+            n->acked[value->id].req = std::make_shared<net::Request>(net::Request::State::COMPLETED);
+        sr->checkAnnounced(value->id);
+    }
+
+    CPPUNIT_ASSERT(results == std::vector<bool> {true});
+    CPPUNIT_ASSERT((steps == std::vector<std::string> {"put done", "cancelled", "checked"}));
+    CPPUNIT_ASSERT(!weakSearch.expired());
+    CPPUNIT_ASSERT(!localDht.getPut(key, value->id));
+    CPPUNIT_ASSERT(!localDht.getLocalById(key, value->id));
+}
+
+void
+NetworkEngineTester::testCancelledPutCanRetryBothFamilies()
+{
+    struct DualStackSocket : TestDatagramSocket
+    {
+        bool hasIPv6() const override { return true; }
+    };
+    std::vector<bool> results;
+    Config config {};
+    config.max_req_per_sec = -1;
+    config.max_peer_req_per_sec = -1;
+
+    auto rd = std::make_unique<std::mt19937_64>(5);
+    Dht localDht(std::make_unique<DualStackSocket>(), config, {}, std::move(rd));
+
+    const auto key = InfoHash::get("retry-on-cancel");
+    auto original = std::make_shared<Value>("original");
+    auto retry = std::make_shared<Value>("retry");
+    original->id = retry->id = 42;
+
+    announceOnSearch(localDht, *makeSearch(localDht, AF_INET, key), original, results);
+    announceOnSearch(localDht, *makeSearch(localDht, AF_INET6, key), original, results);
+
+    // Each family keeps its own announcement: cancelling once must reach both,
+    // so the other family cannot stay pending when the first one answers.
+    CPPUNIT_ASSERT(localDht.cancelPut(key, original->id));
+    CPPUNIT_ASSERT((results == std::vector<bool> {false, false}));
+    CPPUNIT_ASSERT(!localDht.getPut(key, original->id));
+
+    // The caller retries the same value id on the searches left behind, and the
+    // retry is tracked once per family.
+    announceOnSearch(localDht, *localDht.searches(AF_INET).at(key), retry, results);
+    announceOnSearch(localDht, *localDht.searches(AF_INET6).at(key), retry, results);
+    CPPUNIT_ASSERT(localDht.searches(AF_INET).at(key)->getPut(retry->id) == retry);
+    CPPUNIT_ASSERT(localDht.searches(AF_INET6).at(key)->getPut(retry->id) == retry);
+    CPPUNIT_ASSERT(results.size() == 2);
+    CPPUNIT_ASSERT(localDht.cancelPut(key, retry->id));
+    CPPUNIT_ASSERT((results == std::vector<bool> {false, false, false, false}));
+    CPPUNIT_ASSERT(!localDht.getPut(key, retry->id));
+}
+
 void
 NetworkEngineTester::testGetRequestReuse()
 {
