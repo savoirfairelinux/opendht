@@ -35,8 +35,6 @@ constexpr char RESP_MSG_DESTINATION_NOT_FOUND[] = "{\"err\":\"No destination fou
 #endif
 #ifdef OPENDHT_PUSH_NOTIFICATIONS
 constexpr char RESP_MSG_NO_TOKEN[] = "{\"err\":\"No token\"}";
-constexpr char RESP_MSG_INVALID_PING_ID[] = "{\"err\":\"Invalid ping_id\"}";
-constexpr char RESP_MSG_PUSH_UNAVAILABLE[] = "{\"err\":\"Push unavailable\"}";
 #endif
 
 constexpr const std::chrono::minutes PRINT_STATS_PERIOD {2};
@@ -874,26 +872,11 @@ DhtProxyServer::pingPush(restinio::request_handle_t request, restinio::router::r
         Json::Value json;
         json["to"] = root["client_id"];
         json["pong"] = true;
-        if (root.isMember("ping_id")) {
-            const auto& id = root["ping_id"];
-            if (!id.isString() || id.asString().empty() || id.asString().size() > 64) {
-                auto response = initHttpResponse(request->create_response(restinio::status_bad_request()));
-                response.set_body(RESP_MSG_INVALID_PING_ID);
-                return response.done();
-            }
-            json["ping_id"] = id;
-        }
-        if (!sendPushNotification(pushToken, std::move(json), type, true, topic)) {
-            auto response = initHttpResponse(request->create_response(restinio::status_service_unavailable()));
-            response.set_body(RESP_MSG_PUSH_UNAVAILABLE);
-            return response.done();
-        }
-        auto response = initHttpResponse(request->create_response(restinio::status_accepted()));
-        response.set_body("{}");
-        return response.done();
+        sendPushNotification(pushToken, std::move(json), type, true, topic);
     } catch (...) {
         return serverError(*request);
     }
+    return restinio::request_handling_status_t::accepted;
 }
 
 RequestStatus
@@ -1196,12 +1179,12 @@ DhtProxyServer::handlePushListen(const InfoHash& infoHash,
     return true;
 }
 
-bool
+void
 DhtProxyServer::sendPushNotification(
     const std::string& token, Json::Value&& json, PushType type, bool highPriority, const std::string& topic)
 {
     if (pushServer_.empty() && type != PushType::UnifiedPush)
-        return false;
+        return;
 
     unsigned reqid = 0;
     try {
@@ -1246,7 +1229,7 @@ DhtProxyServer::sendPushNotification(
                 } catch (const std::exception& e) {
                     if (logger_)
                         logger_->error("[proxy:server] [notification] encryption failed: {}", e.what());
-                    return false;
+                    return;
                 }
             } else {
                 request->set_body(payloadStr);
@@ -1339,7 +1322,6 @@ DhtProxyServer::sendPushNotification(
         default:
             break;
         }
-        return true;
     } catch (const std::exception& e) {
         if (logger_)
             logger_->error("[proxy:server] [notification] error send push: {}", e.what());
@@ -1347,7 +1329,6 @@ DhtProxyServer::sendPushNotification(
             std::lock_guard l(requestLock_);
             requests_.erase(reqid);
         }
-        return false;
     }
 }
 
