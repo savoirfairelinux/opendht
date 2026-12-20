@@ -27,6 +27,7 @@ class DhtProxyTester : public CppUnit::TestFixture
     CPPUNIT_TEST(testPutGet40KChars);
     CPPUNIT_TEST(testFuzzy);
     CPPUNIT_TEST(testShutdownStop);
+    CPPUNIT_TEST(testShutdownKeepsProxyAliveUntilPutCompletes);
     CPPUNIT_TEST(testGetAfterListen);
     CPPUNIT_TEST(testListenDuplicatePut);
     CPPUNIT_TEST(testPushMultiValueEditExpire);
@@ -89,6 +90,11 @@ public:
     void testFuzzy();
 
     void testShutdownStop();
+    /**
+     * A put still acknowledged while the runner shuts down completes through
+     * the proxy: the proxy must outlive the callback it is invoked from.
+     */
+    void testShutdownKeepsProxyAliveUntilPutCompletes();
     void testGetAfterListen();
     void testListenDuplicatePut();
     void testPushMultiValueEditExpire();
