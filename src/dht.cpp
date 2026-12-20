@@ -1080,9 +1080,17 @@ struct OpStatus
     Status status6;
 };
 
-template<typename T>
+template<typename T, typename Callback>
 struct GetStatus : public OpStatus
 {
+    GetStatus(Callback&& result, DoneCallback&& done)
+    {
+        resultCallback.swap(result);
+        doneCallback.swap(done);
+    }
+
+    Callback resultCallback;
+    DoneCallback doneCallback;
     T values;
     std::vector<Sp<Node>> nodes;
 };
@@ -1143,34 +1151,36 @@ Dht::put(const InfoHash& id, Sp<Value> val, DoneCallback callback, time_point cr
         permanent);
 }
 
-template<typename T>
+template<typename T, typename Callback>
 void
-doneCallbackWrapper(DoneCallback dcb, const std::vector<Sp<Node>>& nodes, GetStatus<T>& op)
+doneCallbackWrapper(const std::vector<Sp<Node>>& nodes, GetStatus<T, Callback>& op)
 {
     if (op.status.done)
         return;
     op.nodes.insert(op.nodes.end(), nodes.begin(), nodes.end());
-    if (op.status.ok or (op.status4.done and op.status6.done)) {
-        bool ok = op.status.ok or op.status4.ok or op.status6.ok;
-        op.status.done = true;
-        if (dcb)
-            dcb(ok, op.nodes);
-    }
+    if (not(op.status.ok or (op.status4.done and op.status6.done)))
+        return;
+
+    op.status.done = true;
+    DoneCallback done;
+    done.swap(op.doneCallback);
+    op.resultCallback = {};
+    if (done)
+        done(op.status.ok or op.status4.ok or op.status6.ok, op.nodes);
 }
 
-template<typename T, typename St, typename Cb, typename Av, typename Cv>
+template<typename T, typename St, typename Callback, typename Av, typename Cv>
 bool
-callbackWrapper(
-    Cb get_cb, DoneCallback done_cb, const std::vector<Sp<T>>& values, Av add_values, Cv cache_values, GetStatus<St>& op)
+callbackWrapper(const std::vector<Sp<T>>& values, Av add_values, Cv cache_values, GetStatus<St, Callback>& op)
 {
     if (op.status.done)
         return false;
     auto newvals = add_values(values);
-    if (not newvals.empty()) {
-        op.status.ok = !get_cb(newvals);
+    if (op.resultCallback and not newvals.empty()) {
+        op.status.ok = not op.resultCallback(newvals);
         cache_values(newvals);
     }
-    doneCallbackWrapper(done_cb, {}, op);
+    doneCallbackWrapper({}, op);
     return !op.status.ok;
 }
 
@@ -1180,18 +1190,18 @@ Dht::get(const InfoHash& id, GetCallback getcb, DoneCallback donecb, Value::Filt
     if (not id) {
         if (logger_)
             logger_->warn("Get called with invalid key");
+        getcb = {};
         if (donecb)
             donecb(false, {});
         return;
     }
     scheduler.syncTime();
 
-    auto op = std::make_shared<GetStatus<std::map<Value::Id, Sp<Value>>>>();
-    auto gcb = [getcb, donecb, op](const std::vector<Sp<Value>>& vals) {
+    auto op = std::make_shared<GetStatus<std::map<Value::Id, Sp<Value>>, GetCallback>>(std::move(getcb),
+                                                                                       std::move(donecb));
+    auto gcb = [op](const std::vector<Sp<Value>>& vals) {
         auto& o = *op;
         return callbackWrapper(
-            getcb,
-            donecb,
             vals,
             [&o](const std::vector<Sp<Value>>& values) {
                 std::vector<Sp<Value>> newvals {};
@@ -1214,17 +1224,18 @@ Dht::get(const InfoHash& id, GetCallback getcb, DoneCallback donecb, Value::Filt
     auto f = filter.chain(q->where.getFilter());
 
     /* Try to answer this search locally. */
-    gcb(getLocal(id, f));
+    if (not gcb(getLocal(id, f)))
+        return;
 
     Dht::search(
         id,
         AF_INET,
         gcb,
         {},
-        [=](bool ok, const std::vector<Sp<Node>>& nodes) {
+        [op](bool ok, const std::vector<Sp<Node>>& nodes) {
             // logger__WARN("DHT done IPv4");
             op->status4 = {true, ok};
-            doneCallbackWrapper(donecb, nodes, *op);
+            doneCallbackWrapper(nodes, *op);
         },
         f,
         q);
@@ -1233,10 +1244,10 @@ Dht::get(const InfoHash& id, GetCallback getcb, DoneCallback donecb, Value::Filt
         AF_INET6,
         gcb,
         {},
-        [=](bool ok, const std::vector<Sp<Node>>& nodes) {
+        [op](bool ok, const std::vector<Sp<Node>>& nodes) {
             // logger__WARN("DHT done IPv6");
             op->status6 = {true, ok};
-            doneCallbackWrapper(donecb, nodes, *op);
+            doneCallbackWrapper(nodes, *op);
         },
         f,
         q);
@@ -1248,18 +1259,18 @@ Dht::query(const InfoHash& id, QueryCallback cb, DoneCallback done_cb, Query&& q
     if (not id) {
         if (logger_)
             logger_->warn("Query called with invalid key");
+        cb = {};
         if (done_cb)
             done_cb(false, {});
         return;
     }
     scheduler.syncTime();
-    auto op = std::make_shared<GetStatus<std::vector<Sp<FieldValueIndex>>>>();
+    auto op = std::make_shared<GetStatus<std::vector<Sp<FieldValueIndex>>, QueryCallback>>(std::move(cb),
+                                                                                           std::move(done_cb));
     auto f = q.where.getFilter();
-    auto qcb = [cb, done_cb, op](const std::vector<Sp<FieldValueIndex>>& fields) {
+    auto qcb = [op](const std::vector<Sp<FieldValueIndex>>& fields) {
         auto& o = *op;
         return callbackWrapper(
-            cb,
-            done_cb,
             fields,
             [&](const std::vector<Sp<FieldValueIndex>>& fields) {
                 std::vector<Sp<FieldValueIndex>> newvals {};
@@ -1290,7 +1301,8 @@ Dht::query(const InfoHash& id, QueryCallback cb, DoneCallback done_cb, Query&& q
     std::transform(values.begin(), values.end(), local_fields.begin(), [&q](const Sp<Value>& v) {
         return std::make_shared<FieldValueIndex>(*v, q.select);
     });
-    qcb(local_fields);
+    if (not qcb(local_fields))
+        return;
 
     auto sq = std::make_shared<Query>(std::move(q));
     Dht::search(
@@ -1298,10 +1310,10 @@ Dht::query(const InfoHash& id, QueryCallback cb, DoneCallback done_cb, Query&& q
         AF_INET,
         {},
         qcb,
-        [=](bool ok, const std::vector<Sp<Node>>& nodes) {
+        [op](bool ok, const std::vector<Sp<Node>>& nodes) {
             // logger__WARN("DHT done IPv4");
             op->status4 = {true, ok};
-            doneCallbackWrapper(done_cb, nodes, *op);
+            doneCallbackWrapper(nodes, *op);
         },
         f,
         sq);
@@ -1310,10 +1322,10 @@ Dht::query(const InfoHash& id, QueryCallback cb, DoneCallback done_cb, Query&& q
         AF_INET6,
         {},
         qcb,
-        [=](bool ok, const std::vector<Sp<Node>>& nodes) {
+        [op](bool ok, const std::vector<Sp<Node>>& nodes) {
             // logger__WARN("DHT done IPv6");
             op->status6 = {true, ok};
-            doneCallbackWrapper(done_cb, nodes, *op);
+            doneCallbackWrapper(nodes, *op);
         },
         f,
         sq);

@@ -223,11 +223,11 @@ public:
     void pingNode(SockAddr sa, DoneCallbackSimple&& cb = {}) override { dht_->pingNode(std::move(sa), std::move(cb)); }
     void query(const InfoHash& key, QueryCallback cb, DoneCallback done_cb = {}, Query&& q = {}) override
     {
-        dht_->query(key, cb, done_cb, std::move(q));
+        dht_->query(key, std::move(cb), std::move(done_cb), std::move(q));
     }
     void query(const InfoHash& key, QueryCallback cb, DoneCallbackSimple done_cb = {}, Query&& q = {}) override
     {
-        dht_->query(key, cb, done_cb, std::move(q));
+        dht_->query(key, std::move(cb), std::move(done_cb), std::move(q));
     }
     std::vector<Sp<Value>> getLocal(const InfoHash& key, const Value::Filter& f = {}) const override
     {
@@ -322,7 +322,7 @@ private:
 
     Sp<Value> checkValue(const Sp<Value>& v);
     ValueCallback getCallbackFilter(const ValueCallback&, Value::Filter&&);
-    GetCallback getCallbackFilter(const GetCallback&, Value::Filter&&);
+    GetCallback getCallbackFilter(GetCallback, Value::Filter&&);
 
     Sp<crypto::Certificate> registerCertificate(const InfoHash& node, const Blob& cert);
     Sp<crypto::Certificate> registerCertificate(const PkId& node, const Blob& cert);
