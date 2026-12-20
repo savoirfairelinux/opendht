@@ -47,6 +47,16 @@ class DhtRunnerTester : public CppUnit::TestFixture
     CPPUNIT_TEST(testBootstrapMissingNodeThenPutFails);
     CPPUNIT_TEST(testShutdownCompletesWithPendingPut);
     CPPUNIT_TEST(testShutdownAfterCancelledPut);
+    CPPUNIT_TEST(testPutReleasesDoneCallbackBeforeShutdown);
+    CPPUNIT_TEST(testJoinCompletesQueuedOperations);
+    CPPUNIT_TEST(testJoinCompletesStartedOperations);
+    CPPUNIT_TEST(testShutdownStopCompletesPendingPing);
+    CPPUNIT_TEST(testShutdownStopCompletesSignedPutDuringLookup);
+#ifdef OPENDHT_PROXY_CLIENT
+    CPPUNIT_TEST(testJoinCompletesProxyOperations);
+    CPPUNIT_TEST(testProxyReplacementCompletesStartedOperations);
+    CPPUNIT_TEST(testProxyRejectsUnsupportedOperations);
+#endif
     CPPUNIT_TEST(testSavedPortFallback);
     CPPUNIT_TEST(testGetAfterListen);
     CPPUNIT_TEST(testListenDuplicatePut);
@@ -100,6 +110,16 @@ public:
     void testBootstrapMissingNodeThenPutFails();
     void testShutdownCompletesWithPendingPut();
     void testShutdownAfterCancelledPut();
+    void testPutReleasesDoneCallbackBeforeShutdown();
+    void testJoinCompletesQueuedOperations();
+    void testJoinCompletesStartedOperations();
+    void testShutdownStopCompletesPendingPing();
+    void testShutdownStopCompletesSignedPutDuringLookup();
+#ifdef OPENDHT_PROXY_CLIENT
+    void testJoinCompletesProxyOperations();
+    void testProxyReplacementCompletesStartedOperations();
+    void testProxyRejectsUnsupportedOperations();
+#endif
     void testSavedPortFallback();
     void testGetAfterListen();
     void testListenDuplicatePut();

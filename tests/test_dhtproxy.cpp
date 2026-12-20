@@ -1025,14 +1025,12 @@ DhtProxyTester::testFuzzy()
     for (size_t i = 0; i < 100; i++) {
         auto nodeTest = std::make_shared<dht::DhtRunner>();
         nodeTest->run(0, clientConfig);
-        nodeTest->put(key, dht::Value(mtu), [&](bool ok) { CPPUNIT_ASSERT(ok); });
-        nodeTest->get(
-            key,
-            [&](const std::vector<std::shared_ptr<dht::Value>>& vals) {
-                values.insert(values.end(), vals.begin(), vals.end());
-                return true;
-            },
-            [&](bool ok) { CPPUNIT_ASSERT(ok); });
+        // The node is destroyed before these operations can finish: join() fails them.
+        nodeTest->put(key, dht::Value(mtu));
+        nodeTest->get(key, dht::GetCallback {[&](const std::vector<std::shared_ptr<dht::Value>>& vals) {
+                          values.insert(values.end(), vals.begin(), vals.end());
+                          return true;
+                      }});
         std::this_thread::sleep_for(5ms);
     }
 

@@ -4,6 +4,9 @@
 #include "test_dhtrunner.h"
 
 #include <opendht/thread_pool.h>
+#ifdef OPENDHT_PROXY_CLIENT
+#include <asio.hpp>
+#endif
 
 #include <chrono>
 #include <future>
@@ -669,6 +672,236 @@ DhtRunnerTester::testShutdownAfterCancelledPut()
     CPPUNIT_ASSERT(stopped);
     node.join();
     CPPUNIT_ASSERT(results == std::vector<bool>({false, false}));
+}
+
+void
+DhtRunnerTester::testPutReleasesDoneCallbackBeforeShutdown()
+{
+    dht::DhtRunner::Config config;
+    config.threaded = false;
+    auto completion = std::make_shared<std::promise<bool>>();
+    auto result = completion->get_future();
+    std::weak_ptr<std::promise<bool>> lifetime = completion;
+    bool releasedBeforeShutdown = false;
+
+    dht::DhtRunner node;
+    node.run(0, config);
+    node.put(dht::InfoHash::get("put-callback-lifetime"),
+             dht::Value {"pending"},
+             [completion = std::move(completion)](bool ok, const auto&) { completion->set_value(ok); });
+    node.shutdown([&] { releasedBeforeShutdown = lifetime.expired(); });
+    node.loop();
+
+    CPPUNIT_ASSERT(result.wait_for(0s) == std::future_status::ready);
+    CPPUNIT_ASSERT(!result.get());
+    CPPUNIT_ASSERT(releasedBeforeShutdown);
+    node.join();
+}
+
+void
+DhtRunnerTester::testJoinCompletesQueuedOperations()
+{
+    using namespace dht;
+    DhtRunner::Config config;
+    config.threaded = false;
+    std::vector<bool> results;
+    bool valuesDelivered = false;
+    DhtRunner node;
+    node.run(0, config);
+    auto key = InfoHash::get("join-queued-operations");
+    auto value = std::make_shared<Value>("pending");
+    value->id = 42;
+    auto done = [&](bool ok) {
+        results.push_back(ok);
+    };
+    node.put(key, value, done);
+    node.cancelPut(key, value->id);
+    node.putSigned(key, value, done);
+    node.putEncrypted(key, PkId {}, value, done);
+    node.get(
+        key,
+        [&](const std::vector<Sp<Value>>&) {
+            valuesDelivered = true;
+            return true;
+        },
+        done);
+    node.query(
+        key,
+        [&](const std::vector<Sp<FieldValueIndex>>&) {
+            valuesDelivered = true;
+            return true;
+        },
+        done);
+    node.bootstrap(node1.getBound(), done);
+
+    CPPUNIT_ASSERT(results.empty());
+    node.join();
+    node.join();
+    CPPUNIT_ASSERT(!valuesDelivered);
+    CPPUNIT_ASSERT(results == std::vector<bool>(6, false));
+
+    // Destruction goes through the same completion path, without running the queue.
+    {
+        DhtRunner destroyed;
+        destroyed.run(0, config);
+        destroyed.put(key, value, done);
+    }
+    CPPUNIT_ASSERT(results == std::vector<bool>(7, false));
+}
+
+void
+DhtRunnerTester::testJoinCompletesStartedOperations()
+{
+    dht::DhtRunner::Config config;
+    config.threaded = false;
+    std::vector<bool> results;
+    dht::DhtRunner node;
+    node.run(0, config);
+    auto key = dht::InfoHash::get("join-started-operations");
+    // Keep the port open without processing DHT packets.
+    dht::net::UdpSocket silentPeer(0);
+    auto peer = silentPeer.getBound(AF_INET);
+    peer.setLoopback();
+    node.bootstrap(dht::InfoHash::get("silent-peer"), peer);
+    node.loop();
+    node.put(key, dht::Value {"pending"}, [&](bool ok) { results.push_back(ok); });
+    node.loop();
+    CPPUNIT_ASSERT(results.empty());
+    node.bootstrap(peer, [&](bool ok) { results.push_back(ok); });
+    node.loop();
+    CPPUNIT_ASSERT(results.empty());
+
+    node.join();
+    CPPUNIT_ASSERT(results == std::vector<bool>(2, false));
+    node.run(0, config);
+    node.put(dht::InfoHash {}, dht::Value {"invalid key"}, [&](bool ok) { results.push_back(ok); });
+    node.loop();
+    node.join();
+    CPPUNIT_ASSERT(results == std::vector<bool>(3, false));
+}
+
+#ifdef OPENDHT_PROXY_CLIENT
+void
+DhtRunnerTester::testJoinCompletesProxyOperations()
+{
+    asio::io_context io;
+    asio::ip::tcp::acceptor server(io, {asio::ip::address_v4::loopback(), 0});
+    dht::DhtRunner::Config config;
+    config.threaded = false;
+    config.proxy_server = "http://127.0.0.1:" + std::to_string(server.local_endpoint().port());
+    std::vector<bool> results;
+    dht::DhtRunner node;
+    node.run(0, config);
+    auto done = [&](bool ok) {
+        results.push_back(ok);
+    };
+    auto key = dht::InfoHash::get("join-proxy-operations");
+    node.put(key, dht::Value {"pending"}, done);
+    auto values = node.get(key);
+    node.loop();
+    CPPUNIT_ASSERT(results.empty());
+    node.join();
+    CPPUNIT_ASSERT(results == std::vector<bool>({false}));
+    CPPUNIT_ASSERT(values.wait_for(0s) == std::future_status::ready);
+    CPPUNIT_ASSERT(values.get().empty());
+}
+
+void
+DhtRunnerTester::testProxyReplacementCompletesStartedOperations()
+{
+    asio::io_context io;
+    asio::ip::tcp::acceptor oldServer(io, {asio::ip::address_v4::loopback(), 0});
+    asio::ip::tcp::acceptor newServer(io, {asio::ip::address_v4::loopback(), 0});
+    dht::DhtRunner::Config config;
+    config.threaded = false;
+    config.proxy_server = "http://127.0.0.1:" + std::to_string(oldServer.local_endpoint().port());
+    std::vector<bool> results;
+    dht::DhtRunner node;
+    node.run(0, config);
+    auto key = dht::InfoHash::get("replace-proxy-operations");
+    node.put(key, dht::Value {"started"}, [&](bool ok) { results.push_back(ok); });
+    node.loop();
+    node.put(key, dht::Value {"queued"}, [&](bool ok) { results.push_back(ok); });
+    node.setProxyServer("http://127.0.0.1:" + std::to_string(newServer.local_endpoint().port()));
+    node.loop();
+    CPPUNIT_ASSERT(results == std::vector<bool>({false}));
+    node.join();
+    CPPUNIT_ASSERT(results == std::vector<bool>(2, false));
+}
+
+void
+DhtRunnerTester::testProxyRejectsUnsupportedOperations()
+{
+    dht::DhtRunner::Config config;
+    config.threaded = false;
+    config.proxy_server = "http://127.0.0.1:1";
+    std::vector<bool> results;
+    bool stopped = false;
+    dht::DhtRunner node;
+    node.run(0, config);
+    auto done = [&](bool ok) {
+        results.push_back(ok);
+    };
+    node.bootstrap(node1.getBound(), done);
+    node.bootstrap(std::vector<dht::SockAddr> {}, done);
+    node.query(dht::InfoHash::get("proxy-unsupported"), [](const auto&) { return true; }, done);
+    node.shutdown([&] { stopped = true; }, true);
+    node.loop();
+    node.loop(); // Process the standard queue after the priority pings.
+    CPPUNIT_ASSERT(results == std::vector<bool>(3, false));
+    CPPUNIT_ASSERT(stopped);
+    node.join();
+}
+#endif
+
+void
+DhtRunnerTester::testShutdownStopCompletesPendingPing()
+{
+    dht::DhtRunner::Config config;
+    config.threaded = false;
+    dht::net::UdpSocket silentPeer(0);
+    auto peer = silentPeer.getBound(AF_INET);
+    peer.setLoopback();
+    std::vector<bool> results;
+    bool stopped = false;
+    dht::DhtRunner node;
+    node.run(0, config);
+    node.bootstrap(peer, [&](bool ok) { results.push_back(ok); });
+    node.loop();
+    CPPUNIT_ASSERT(results.empty());
+    node.shutdown([&] { stopped = true; }, true);
+    node.loop();
+    CPPUNIT_ASSERT(stopped);
+    node.join();
+    CPPUNIT_ASSERT(results == std::vector<bool>({false}));
+}
+
+void
+DhtRunnerTester::testShutdownStopCompletesSignedPutDuringLookup()
+{
+    dht::DhtRunner::Config config;
+    config.threaded = false;
+    config.dht_config.id = dht::crypto::generateEcIdentity("signed-shutdown");
+    dht::net::UdpSocket silentPeer(0);
+    auto peer = silentPeer.getBound(AF_INET);
+    peer.setLoopback();
+    std::vector<bool> results;
+    bool stopped = false;
+    dht::DhtRunner node;
+    node.run(0, config);
+    node.bootstrap(dht::InfoHash::get("silent-signed-peer"), peer);
+    node.loop();
+    auto key = dht::InfoHash::get("pending-signed-put");
+    node.putSigned(key, dht::Value {"pending"}, [&](bool ok) { results.push_back(ok); });
+    node.loop();
+    CPPUNIT_ASSERT(results.empty());
+
+    node.shutdown([&] { stopped = true; }, true);
+    node.loop();
+    CPPUNIT_ASSERT(stopped);
+    CPPUNIT_ASSERT(results == std::vector<bool>({false}));
+    node.join();
+    CPPUNIT_ASSERT(results == std::vector<bool>({false}));
 }
 
 void
