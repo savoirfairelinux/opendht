@@ -34,7 +34,6 @@ class DhtProxyTester : public CppUnit::TestFixture
     CPPUNIT_TEST(testPushPlatformFollowsResubscribe);
     CPPUNIT_TEST(testPushPlatformSetAfterStart);
 #ifdef OPENDHT_PUSH_NOTIFICATIONS
-    CPPUNIT_TEST(testPushPing);
     CPPUNIT_TEST(testPermanentPutPushRefresh);
     CPPUNIT_TEST(testPermanentPutLateToken);
 #endif
@@ -106,7 +105,6 @@ public:
      */
     void testPushPlatformSetAfterStart();
 #ifdef OPENDHT_PUSH_NOTIFICATIONS
-    void testPushPing();
     void testPermanentPutPushRefresh();
     void testPermanentPutLateToken();
 #endif

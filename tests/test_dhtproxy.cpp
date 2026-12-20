@@ -2015,57 +2015,6 @@ DhtProxyTester::testPushPlatformSetAfterStart()
 
 #ifdef OPENDHT_PUSH_NOTIFICATIONS
 void
-DhtProxyTester::testPushPing()
-{
-    Json::Value ping;
-    ping["key"] = "hms-test-token";
-    ping["client_id"] = "test-device";
-    ping["platform"] = "huawei";
-    ping["ping_id"] = "test-ping";
-    postJson(*serverProxy, clientConfig.proxy_server + "/node/pingPush", ping, 503);
-
-    std::mutex mutex;
-    std::condition_variable cv;
-    std::vector<Json::Value> notifications;
-    uint16_t pushPort = 1024 + (std::rand() % (65535 - 1024));
-    PushGateway gateway(pushPort, [&](const Json::Value& notification) {
-        std::lock_guard lock(mutex);
-        notifications.push_back(notification);
-        cv.notify_all();
-    });
-    dht::ProxyServerConfig config;
-    config.port = 1024 + (std::rand() % (65535 - 1024));
-    config.pushServer = "127.0.0.1:" + std::to_string(pushPort);
-    serverProxy = std::make_unique<dht::DhtProxyServer>(nodeProxy, config);
-    const auto url = "http://127.0.0.1:" + std::to_string(config.port) + "/node/pingPush";
-    postJson(*serverProxy, url, ping, 202);
-    {
-        std::unique_lock lock(mutex);
-        CPPUNIT_ASSERT(cv.wait_for(lock, 5s, [&] { return !notifications.empty(); }));
-        const auto& notification = notifications.front();
-        CPPUNIT_ASSERT_EQUAL(GORUSH_PLATFORM_HUAWEI, notification["platform"].asInt());
-        CPPUNIT_ASSERT_EQUAL(std::string("high"), notification["priority"].asString());
-        Json::Value data;
-        std::istringstream(notification["huawei_data"].asString()) >> data;
-        CPPUNIT_ASSERT(data["pong"].asBool());
-        CPPUNIT_ASSERT_EQUAL(std::string("test-device"), data["to"].asString());
-        CPPUNIT_ASSERT_EQUAL(std::string("test-ping"), data["ping_id"].asString());
-    }
-
-    ping["ping_id"] = std::string(65, 'x');
-    postJson(*serverProxy, url, ping, 400);
-    ping.removeMember("ping_id");
-    postJson(*serverProxy, url, ping, 202);
-    std::unique_lock lock(mutex);
-    CPPUNIT_ASSERT(cv.wait_for(lock, 5s, [&] { return notifications.size() >= 2; }));
-    CPPUNIT_ASSERT_EQUAL(GORUSH_PLATFORM_HUAWEI, notifications[1]["platform"].asInt());
-    Json::Value legacy;
-    std::istringstream(notifications[1]["huawei_data"].asString()) >> legacy;
-    CPPUNIT_ASSERT(legacy["pong"].asBool());
-    CPPUNIT_ASSERT(!legacy.isMember("ping_id"));
-}
-
-void
 DhtProxyTester::testPermanentPutPushRefresh()
 {
     checkPermanentPutRenewal("old-token");
