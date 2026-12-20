@@ -33,6 +33,10 @@ class DhtProxyTester : public CppUnit::TestFixture
     CPPUNIT_TEST(testPushRefreshAfterEditKeepsLatest);
     CPPUNIT_TEST(testPushPlatformFollowsResubscribe);
     CPPUNIT_TEST(testPushPlatformSetAfterStart);
+#ifdef OPENDHT_PUSH_NOTIFICATIONS
+    CPPUNIT_TEST(testPushPing);
+    CPPUNIT_TEST(testPermanentPutPushRefresh);
+#endif
     CPPUNIT_TEST_SUITE_END();
 
 public:
@@ -100,6 +104,10 @@ public:
      * by its next subscriptions.
      */
     void testPushPlatformSetAfterStart();
+#ifdef OPENDHT_PUSH_NOTIFICATIONS
+    void testPushPing();
+    void testPermanentPutPushRefresh();
+#endif
 
 private:
     dht::DhtRunner::Config clientConfig {};
