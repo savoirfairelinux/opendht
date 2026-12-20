@@ -44,6 +44,29 @@ constexpr const std::chrono::minutes PRINT_STATS_PERIOD {2};
 using ResponseByParts = restinio::chunked_output_t;
 using ResponseByPartsBuilder = restinio::response_builder_t<ResponseByParts>;
 
+struct DhtProxyServer::ResponseContext
+{
+    explicit ResponseContext(const std::shared_ptr<asio::io_context>& ioContext)
+        : io(ioContext)
+    {}
+
+    static DoneCallbackSimple finishGet(const std::shared_ptr<ResponseContext>& context,
+                                        std::shared_ptr<ResponseByPartsBuilder> response)
+    {
+        return [context, response = std::move(response)](bool) {
+            std::lock_guard lock(context->mutex);
+            if (not context->stopped)
+                response->done();
+        };
+    }
+
+    // Keep the executor alive until the last response is released.
+    std::shared_ptr<asio::io_context> io;
+    std::mutex mutex;
+    Json::StreamWriterBuilder jsonBuilder;
+    bool stopped {false};
+};
+
 namespace http {
 /**
  * Session value associated with a connection_id_t key.
@@ -265,6 +288,7 @@ DhtProxyServer::DhtProxyServer(const std::shared_ptr<DhtRunner>& dht,
                                const ProxyServerConfig& config,
                                const std::shared_ptr<dht::Logger>& logger)
     : ioContext_(std::make_shared<asio::io_context>())
+    , responseContext_(std::make_shared<ResponseContext>(ioContext_))
     , dht_(dht)
     , persistPath_(config.persistStatePath)
     , logger_(logger)
@@ -292,6 +316,7 @@ DhtProxyServer::DhtProxyServer(const std::shared_ptr<DhtRunner>& dht,
 
     jsonBuilder_["commentStyle"] = "None";
     jsonBuilder_["indentation"] = "";
+    responseContext_->jsonBuilder = jsonBuilder_;
 
     if (!pushServer_.empty()) {
         // no host delim, assume port only
@@ -546,6 +571,10 @@ DhtProxyServer::io_context() const
 
 DhtProxyServer::~DhtProxyServer()
 {
+    {
+        std::lock_guard lock(responseContext_->mutex);
+        responseContext_->stopped = true;
+    }
     if (not persistPath_.empty()) {
         if (logger_)
             logger_->debug("[proxy:server] Saving proxy state to {}", persistPath_);
@@ -691,6 +720,28 @@ DhtProxyServer::initHttpResponse(HttpResponse response)
     return response;
 }
 
+DoneCallbackSimple
+DhtProxyServer::putResponse(restinio::request_handle_t request,
+                            Sp<Value> value,
+                            const std::shared_ptr<ResponseContext>& context)
+{
+    // The runner may finish the PUT even after the proxy server has stopped.
+    return [context, request = std::move(request), value = std::move(value)](bool ok) {
+        std::lock_guard lock(context->mutex);
+        if (context->stopped)
+            return;
+        if (ok) {
+            auto response = initHttpResponse(request->create_response());
+            response.append_body(Json::writeString(context->jsonBuilder, value->toJson()) + "\n");
+            response.done();
+        } else {
+            auto response = initHttpResponse(request->create_response(restinio::status_bad_gateway()));
+            response.set_body(RESP_MSG_PUT_FAILED);
+            response.done();
+        }
+    };
+}
+
 std::unique_ptr<RestRouter>
 DhtProxyServer::createRestRouter()
 {
@@ -809,16 +860,19 @@ DhtProxyServer::get(restinio::request_handle_t request, restinio::router::route_
         response->flush();
         dht_->get(
             infoHash,
-            [this, response](const std::vector<Sp<Value>>& values) {
+            [context = responseContext_, response](const std::vector<Sp<Value>>& values) {
+                std::lock_guard lock(context->mutex);
+                if (context->stopped)
+                    return false;
                 std::ostringstream output;
                 for (const auto& value : values) {
-                    output << Json::writeString(jsonBuilder_, value->toJson()) << "\n";
+                    output << Json::writeString(context->jsonBuilder, value->toJson()) << "\n";
                 }
                 response->append_chunk(output.str());
                 response->flush();
                 return true;
             },
-            [response](bool /*ok*/) { response->done(); });
+            ResponseContext::finishGet(responseContext_, response));
         return restinio::request_handling_status_t::accepted;
     } catch (const std::exception& e) {
         return serverError(*request);
@@ -1040,13 +1094,16 @@ DhtProxyServer::subscribe(restinio::request_handle_t request, restinio::router::
                 // No Refresh
                 dht_->get(
                     infoHash,
-                    [this, response](const Sp<Value>& value) {
-                        auto output = Json::writeString(jsonBuilder_, value->toJson()) + "\n";
+                    [context = responseContext_, response](const Sp<Value>& value) {
+                        std::lock_guard lock(context->mutex);
+                        if (context->stopped)
+                            return false;
+                        auto output = Json::writeString(context->jsonBuilder, value->toJson()) + "\n";
                         response->append_chunk(output);
                         response->flush();
                         return true;
                     },
-                    [response](bool) { response->done(); });
+                    ResponseContext::finishGet(responseContext_, response));
             } else {
                 // Refresh
                 response->append_chunk("{}\n");
@@ -1545,22 +1602,7 @@ DhtProxyServer::put(restinio::request_handle_t request, restinio::router::route_
 #endif
             }
 
-            dht_->put(
-                infoHash,
-                value,
-                [this, request, value](bool ok) {
-                    if (ok) {
-                        auto response = initHttpResponse(request->create_response());
-                        response.append_body(Json::writeString(jsonBuilder_, value->toJson()) + "\n");
-                        response.done();
-                    } else {
-                        auto response = initHttpResponse(request->create_response(restinio::status_bad_gateway()));
-                        response.set_body(RESP_MSG_PUT_FAILED);
-                        response.done();
-                    }
-                },
-                dht::time_point::max(),
-                permanent);
+            dht_->put(infoHash, value, putResponse(request, value, responseContext_), dht::time_point::max(), permanent);
             return restinio::request_handling_status_t::accepted;
         } else {
             auto response = initHttpResponse(request->create_response(restinio::status_bad_request()));
@@ -1599,18 +1641,7 @@ DhtProxyServer::putSigned(restinio::request_handle_t request, restinio::router::
         if (reader->parse(char_data, char_data + request->body().size(), &root, &err)) {
             auto value = std::make_shared<Value>(root);
 
-            dht_->putSigned(infoHash, value, [this, request, value](bool ok) {
-                if (ok) {
-                    auto output = Json::writeString(jsonBuilder_, value->toJson()) + "\n";
-                    auto response = initHttpResponse(request->create_response());
-                    response.append_body(output);
-                    response.done();
-                } else {
-                    auto response = initHttpResponse(request->create_response(restinio::status_bad_gateway()));
-                    response.set_body(RESP_MSG_PUT_FAILED);
-                    response.done();
-                }
-            });
+            dht_->putSigned(infoHash, value, putResponse(request, value, responseContext_));
             return restinio::request_handling_status_t::accepted;
         } else {
             auto response = initHttpResponse(request->create_response(restinio::status_bad_request()));
@@ -1652,17 +1683,7 @@ DhtProxyServer::putEncrypted(restinio::request_handle_t request, restinio::route
                 return response.done();
             }
             auto value = std::make_shared<Value>(root);
-            dht_->putEncrypted(infoHash, to, value, [this, request, value](bool ok) {
-                if (ok) {
-                    auto response = initHttpResponse(request->create_response());
-                    response.append_body(Json::writeString(jsonBuilder_, value->toJson()) + "\n");
-                    response.done();
-                } else {
-                    auto response = initHttpResponse(request->create_response(restinio::status_bad_gateway()));
-                    response.set_body(RESP_MSG_PUT_FAILED);
-                    response.done();
-                }
-            });
+            dht_->putEncrypted(infoHash, to, value, putResponse(request, value, responseContext_));
             return restinio::request_handling_status_t::accepted;
         } else {
             auto response = initHttpResponse(request->create_response(restinio::status_bad_request()));
@@ -1709,12 +1730,15 @@ DhtProxyServer::getFiltered(restinio::request_handle_t request, restinio::router
         response->flush();
         dht_->get(
             infoHash,
-            [this, response](const Sp<Value>& value) {
-                response->append_chunk(Json::writeString(jsonBuilder_, value->toJson()) + "\n");
+            [context = responseContext_, response](const Sp<Value>& value) {
+                std::lock_guard lock(context->mutex);
+                if (context->stopped)
+                    return false;
+                response->append_chunk(Json::writeString(context->jsonBuilder, value->toJson()) + "\n");
                 response->flush();
                 return true;
             },
-            [response](bool /*ok*/) { response->done(); },
+            ResponseContext::finishGet(responseContext_, response),
             {},
             query);
         return restinio::request_handling_status_t::accepted;
