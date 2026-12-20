@@ -418,42 +418,7 @@ DhtProxyServer::loadState(Is& is, size_t size)
                     logger_->debug("[proxy:server] Loading {} persistent puts", puts_.size());
                 for (auto& put : puts_) {
                     for (auto& pput : put.second.puts) {
-                        pput.second.expireTimer = std::make_unique<asio::system_timer>(io_context(),
-                                                                                       pput.second.expiration);
-                        pput.second.expireTimer->async_wait(std::bind(&DhtProxyServer::handleCancelPermamentPut,
-                                                                      this,
-                                                                      std::placeholders::_1,
-                                                                      put.first,
-                                                                      pput.first));
-#ifdef OPENDHT_PUSH_NOTIFICATIONS
-                        if (not pput.second.pushToken.empty()) {
-                            auto jsonProvider = [infoHash = put.first.toString(),
-                                                 clientId = pput.second.clientId,
-                                                 vid = pput.first,
-                                                 sessionCtx = pput.second.sessionCtx]() {
-                                Json::Value json;
-                                json["timeout"] = infoHash;
-                                json["to"] = clientId;
-                                json["vid"] = std::to_string(vid);
-                                if (sessionCtx) {
-                                    std::lock_guard l(sessionCtx->lock);
-                                    json["s"] = sessionCtx->sessionId;
-                                }
-                                return json;
-                            };
-                            pput.second.expireNotifyTimer = std::make_unique<asio::system_timer>(io_context(),
-                                                                                                 pput.second.expiration
-                                                                                                     - proxy::OP_MARGIN);
-                            pput.second.expireNotifyTimer->async_wait(
-                                std::bind(&DhtProxyServer::handleNotifyPushListenExpire,
-                                          this,
-                                          std::placeholders::_1,
-                                          pput.second.pushToken,
-                                          std::move(jsonProvider),
-                                          pput.second.type,
-                                          pput.second.topic));
-                        }
-#endif
+                        schedulePermanentPut(put.first, pput.first, pput.second);
                         dht_->put(put.first, pput.second.value, DoneCallbackSimple {}, dht::time_point::max(), true);
                     }
                 }
@@ -1127,7 +1092,7 @@ DhtProxyServer::handleNotifyPushListenExpire(const asio::error_code& ec,
             logger_->error("[proxy:server] [subscribe] error sending put refresh: {}", ec.message());
     }
     if (logger_)
-        logger_->debug("[proxy:server] [subscribe] sending refresh to {} token", pushToken);
+        logger_->debug("[proxy:server] [subscribe] sending push refresh");
     sendPushNotification(pushToken, jsonProvider(), type, false, topic);
 }
 
@@ -1389,6 +1354,36 @@ DhtProxyServer::sendPushNotification(
 #endif // OPENDHT_PUSH_NOTIFICATIONS
 
 void
+DhtProxyServer::schedulePermanentPut(const InfoHash& key, Value::Id vid, PermanentPut& put)
+{
+    put.expireTimer = std::make_unique<asio::system_timer>(io_context(), put.expiration);
+    put.expireTimer->async_wait(std::bind(&DhtProxyServer::handleCancelPermamentPut, this, _1, key, vid));
+#ifdef OPENDHT_PUSH_NOTIFICATIONS
+    if (put.pushToken.empty())
+        return;
+    auto jsonProvider = [key, vid, clientId = put.clientId, sessionCtx = put.sessionCtx]() {
+        Json::Value json;
+        json["timeout"] = key.toString();
+        json["to"] = clientId;
+        json["vid"] = std::to_string(vid);
+        if (sessionCtx) {
+            std::lock_guard l(sessionCtx->lock);
+            json["s"] = sessionCtx->sessionId;
+        }
+        return json;
+    };
+    put.expireNotifyTimer = std::make_unique<asio::system_timer>(io_context(), put.expiration - proxy::OP_MARGIN);
+    put.expireNotifyTimer->async_wait(std::bind(&DhtProxyServer::handleNotifyPushListenExpire,
+                                                this,
+                                                _1,
+                                                put.pushToken,
+                                                std::move(jsonProvider),
+                                                put.type,
+                                                put.topic));
+#endif
+}
+
+void
 DhtProxyServer::handleCancelPermamentPut(const asio::error_code& ec, const InfoHash& key, Value::Id vid)
 {
     if (ec == asio::error::operation_aborted)
@@ -1457,92 +1452,41 @@ DhtProxyServer::put(restinio::request_handle_t request, restinio::router::route_
                     topic = pVal["topic"].asString();
                 }
                 std::lock_guard lock(lockSearchPuts_);
-                auto timeout = sys_clock::now() + proxy::OP_TIMEOUT;
                 auto& sPuts = puts_[infoHash];
+                bool duplicate = false;
                 if (value->id == Value::INVALID_ID) {
                     for (auto& pp : sPuts.puts) {
                         if (pp.second.pushToken == pushToken and pp.second.clientId == clientId
                             and pp.second.value->contentEquals(*value)) {
-                            pp.second.expireTimer->expires_at(timeout);
-                            pp.second.expireTimer->async_wait(std::bind(&DhtProxyServer::handleCancelPermamentPut,
-                                                                        this,
-                                                                        std::placeholders::_1,
-                                                                        infoHash,
-                                                                        pp.second.value->id));
-                            if (not sessionId.empty()) {
-                                if (not pp.second.sessionCtx)
-                                    pp.second.sessionCtx = std::make_shared<PushSessionContext>(sessionId);
-                                else {
-                                    std::lock_guard l(pp.second.sessionCtx->lock);
-                                    pp.second.sessionCtx->sessionId = sessionId;
-                                }
-                            }
-                            auto response = initHttpResponse(request->create_response());
-                            response.append_body(Json::writeString(jsonBuilder_, pp.second.value->toJson()) + "\n");
-                            return response.done();
+                            value = pp.second.value;
+                            duplicate = true;
+                            break;
                         }
                     }
-                    value->id = std::uniform_int_distribution<Value::Id> {1}(rd);
+                    if (!duplicate)
+                        value->id = std::uniform_int_distribution<Value::Id> {1}(rd);
                 }
 
-                auto vid = value->id;
-                auto& pput = sPuts.puts[vid];
+                // Replace the entire lease, including the timers bound to its previous destination.
+                PermanentPut pput;
                 pput.value = value;
-                pput.expiration = timeout;
-                if (not pput.expireTimer) {
-                    // cancel permanent put
-                    pput.expireTimer = std::make_unique<asio::system_timer>(io_context(), timeout);
+                pput.expiration = sys_clock::now() + proxy::OP_TIMEOUT;
 #ifdef OPENDHT_PUSH_NOTIFICATIONS
-                    if (not pushToken.empty()) {
-                        pput.pushToken = pushToken;
-                        pput.clientId = clientId;
-                        pput.type = getTypeFromString(platform);
-                        if (topic.empty())
-                            topic = getDefaultTopic(pput.type);
-                        pput.topic = topic;
-                        pput.sessionCtx = std::make_shared<PushSessionContext>(sessionId);
-                    }
-#endif
-                } else {
-                    if (not sessionId.empty()) {
-                        if (not pput.sessionCtx)
-                            pput.sessionCtx = std::make_shared<PushSessionContext>(sessionId);
-                        else {
-                            std::lock_guard l(pput.sessionCtx->lock);
-                            pput.sessionCtx->sessionId = sessionId;
-                        }
-                    }
-                    pput.expireTimer->expires_at(timeout);
-                }
-                pput.expireTimer->async_wait(
-                    std::bind(&DhtProxyServer::handleCancelPermamentPut, this, std::placeholders::_1, infoHash, vid));
-
-#ifdef OPENDHT_PUSH_NOTIFICATIONS
-                // notify put permanent expiration
-                if (pput.sessionCtx) {
-                    auto jsonProvider = [infoHash, clientId, vid, sessionCtx = pput.sessionCtx]() {
-                        Json::Value json;
-                        json["timeout"] = infoHash.toString();
-                        json["to"] = clientId;
-                        json["vid"] = std::to_string(vid);
-                        std::lock_guard l(sessionCtx->lock);
-                        json["s"] = sessionCtx->sessionId;
-                        return json;
-                    };
-                    if (!pput.expireNotifyTimer)
-                        pput.expireNotifyTimer = std::make_unique<asio::system_timer>(io_context(),
-                                                                                      timeout - proxy::OP_MARGIN);
-                    else
-                        pput.expireNotifyTimer->expires_at(timeout - proxy::OP_MARGIN);
-                    pput.expireNotifyTimer->async_wait(std::bind(&DhtProxyServer::handleNotifyPushListenExpire,
-                                                                 this,
-                                                                 std::placeholders::_1,
-                                                                 pushToken,
-                                                                 std::move(jsonProvider),
-                                                                 pput.type,
-                                                                 pput.topic));
+                if (not pushToken.empty()) {
+                    pput.pushToken = std::move(pushToken);
+                    pput.clientId = std::move(clientId);
+                    pput.type = getTypeFromString(platform);
+                    pput.topic = topic.empty() ? getDefaultTopic(pput.type) : std::move(topic);
+                    pput.sessionCtx = std::make_shared<PushSessionContext>(sessionId);
                 }
 #endif
+                schedulePermanentPut(infoHash, value->id, pput);
+                sPuts.puts.insert_or_assign(value->id, std::move(pput));
+                if (duplicate) {
+                    auto response = initHttpResponse(request->create_response());
+                    response.append_body(Json::writeString(jsonBuilder_, value->toJson()) + "\n");
+                    return response.done();
+                }
             }
 
             dht_->put(
