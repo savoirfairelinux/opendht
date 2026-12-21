@@ -1618,9 +1618,13 @@ Dht::storageRemoved(const InfoHash& id, Storage& st, const std::vector<Sp<Value>
             }
         }
     }
-    for (const auto& local_listeners : st.local_listeners) {
-        local_listeners.second.get_cb(values, true);
-    }
+    // Returning false cancels the listener and erases it from local_listeners.
+    std::vector<ValueCallback> callbacks;
+    callbacks.reserve(st.local_listeners.size());
+    for (const auto& listener : st.local_listeners)
+        callbacks.emplace_back(listener.second.get_cb);
+    for (const auto& callback : callbacks)
+        callback(values, true);
 }
 
 void
