@@ -999,8 +999,22 @@ Dht::listen(const InfoHash& id, ValueCallback cb, Value::Filter f, Where where)
             return 0;
     }
 
-    auto token4 = Dht::listenTo(id, AF_INET, gcb, filter, query);
-    auto token6 = token4 == 0 ? 0 : Dht::listenTo(id, AF_INET6, gcb, filter, query);
+    size_t token4 = 0;
+    size_t token6 = 0;
+    try {
+        token4 = Dht::listenTo(id, AF_INET, gcb, filter, query);
+        token6 = token4 == 0 ? 0 : Dht::listenTo(id, AF_INET6, gcb, filter, query);
+    } catch (...) {
+        // Release the listeners registered before a search could not be created.
+        if (tokenlocal)
+            st->second.cancelListen(tokenlocal);
+        if (token4) {
+            auto sr = dht4.searches.find(id);
+            if (sr != dht4.searches.end())
+                sr->second->cancelListen(token4, scheduler);
+        }
+        throw;
+    }
     if (token6 == 0 && st != store.end()) {
         st->second.cancelListen(tokenlocal);
         return 0;
