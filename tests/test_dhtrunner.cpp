@@ -704,9 +704,16 @@ DhtRunnerTester::testRejectedLookupReleasesResultCallback()
     dht::DhtRunner node;
     auto key = dht::InfoHash::get("rejected-lookup");
     for (bool query : {false, true}) {
-        auto capture = std::make_shared<int>();
-        std::weak_ptr<int> lifetime = capture;
-        auto result = [capture = std::move(capture)](const auto&) { return bool(capture); };
+        auto capture = std::make_shared<unsigned>();
+        std::weak_ptr<unsigned> lifetime = capture;
+        unsigned resultCalls = 0;
+        // Keep the callable out of std::function's inline storage, which may
+        // retain its own copy when moved during synchronous submission.
+        auto result = [capture = std::move(capture), &resultCalls](const auto& values) {
+            *capture += values.size();
+            ++resultCalls;
+            return true;
+        };
         unsigned doneCalls = 0;
         bool released = false;
         bool succeeded = true;
@@ -719,6 +726,7 @@ DhtRunnerTester::testRejectedLookupReleasesResultCallback()
             node.query(key, std::move(result), std::move(done));
         else
             node.get(key, dht::GetCallback {std::move(result)}, std::move(done));
+        CPPUNIT_ASSERT_EQUAL(0u, resultCalls);
         CPPUNIT_ASSERT_EQUAL(1u, doneCalls);
         CPPUNIT_ASSERT(!succeeded);
         CPPUNIT_ASSERT(released);
