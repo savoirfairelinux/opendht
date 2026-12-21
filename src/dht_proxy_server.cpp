@@ -690,7 +690,10 @@ DhtProxyServer::updateStats(std::shared_ptr<NodeInfo> info) const
 void
 DhtProxyServer::updateStats()
 {
-    dht_->getNodeInfo([this](std::shared_ptr<NodeInfo> newInfo) {
+    dht_->getNodeInfo([this, context = responseContext_](std::shared_ptr<NodeInfo> newInfo) {
+        std::lock_guard lock(context->mutex);
+        if (context->stopped)
+            return;
         stats_ = updateStats(newInfo);
         nodeInfo_ = newInfo;
         if (logger_) {
