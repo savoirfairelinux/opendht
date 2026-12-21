@@ -1086,6 +1086,62 @@ DhtProxyTester::testShutdownStop()
 }
 
 void
+DhtProxyTester::testServerTeardownWithPendingRequests()
+{
+    // The runner is not threaded: requests stay queued until loop() or join().
+    dht::DhtRunner::Config config;
+    config.threaded = false;
+    auto node = std::make_shared<dht::DhtRunner>();
+    node->run(0, config);
+    auto key = dht::InfoHash::get("server-teardown-pending-requests");
+    node->put(key, dht::Value("local"));
+
+    uint16_t port;
+    {
+        asio::io_context io;
+        asio::ip::tcp::acceptor acceptor(io, {asio::ip::address_v4::loopback(), 0});
+        port = acceptor.local_endpoint().port();
+    }
+    dht::ProxyServerConfig serverConfig;
+    serverConfig.port = port;
+    auto server = std::make_unique<dht::DhtProxyServer>(node, serverConfig);
+    // Store the value and run the startup statistics request while the server exists.
+    node->loop();
+    const auto pendingOps = node->getNodeInfo().ongoing_ops;
+
+    Json::StreamWriterBuilder jsonBuilder;
+    jsonBuilder["indentation"] = "";
+    auto body = Json::writeString(jsonBuilder, dht::Value("pending").toJson());
+    std::string requests = "GET /key/" + key.toString()
+                           + " HTTP/1.1\r\n"
+                             "Host: 127.0.0.1\r\n\r\n"
+                             "POST /key/"
+                           + key.toString()
+                           + " HTTP/1.1\r\n"
+                             "Host: 127.0.0.1\r\n"
+                             "Content-Type: application/json\r\n"
+                             "Content-Length: "
+                           + std::to_string(body.size()) + "\r\n\r\n" + body;
+    asio::io_context io;
+    asio::ip::tcp::socket getSocket(io), putSocket(io);
+    getSocket.connect({asio::ip::address_v4::loopback(), port});
+    putSocket.connect({asio::ip::address_v4::loopback(), port});
+    auto split = requests.find("POST ");
+    asio::write(getSocket, asio::buffer(requests.substr(0, split)));
+    asio::write(putSocket, asio::buffer(requests.substr(split)));
+
+    auto deadline = std::chrono::steady_clock::now() + 10s;
+    while (node->getNodeInfo().ongoing_ops < pendingOps + 2 and std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(10ms);
+    CPPUNIT_ASSERT_EQUAL(pendingOps + 2, node->getNodeInfo().ongoing_ops);
+
+    // The GET delivers the local value and the PUT fails after the server is gone.
+    server.reset();
+    node->loop();
+    node->join();
+}
+
+void
 DhtProxyTester::testGetAfterListen()
 {
     // Test that get() through proxy returns cached values after listen is synced,
