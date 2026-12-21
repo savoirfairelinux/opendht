@@ -1886,6 +1886,7 @@ DhtRunnerTester::testJoinCallbacksCanUseRunner()
     config.threaded = false;
     std::vector<bool> results;
     bool callbackSawStoppedRunner = false;
+    bool diagnosticsWereEmpty = false;
     dht::DhtRunner node;
     node.run(0, config);
     auto key = dht::InfoHash::get("join-reentrant-operations");
@@ -1893,11 +1894,20 @@ DhtRunnerTester::testJoinCallbacksCanUseRunner()
     node.put(key, value, [&](bool ok) {
         // These methods take different runner locks and must be callable here.
         callbackSawStoppedRunner = node.getNodeInfo().ongoing_ops == 0;
+        unsigned good = 1, dubious = 1, cached = 1, incoming = 1;
+        auto knownNodes = node.getNodesStats(AF_INET, &good, &dubious, &cached, &incoming);
+        diagnosticsWereEmpty = knownNodes == 0 && good == 0 && dubious == 0 && cached == 0 && incoming == 0
+                               && node.getNodesStats(AF_INET).getKnownNodes() == 0 && node.getNodeMessageStats().empty()
+                               && node.getStorageLog().empty() && node.getStorageLog(key).empty()
+                               && node.getRoutingTablesLog(AF_INET).empty() && node.getSearchesLog().empty()
+                               && node.getSearchLog(key).empty();
+        node.dumpTables();
         node.put(key, value, [&](bool ok) { results.push_back(ok); });
         results.push_back(ok);
     });
     node.join();
     CPPUNIT_ASSERT(callbackSawStoppedRunner);
+    CPPUNIT_ASSERT(diagnosticsWereEmpty);
     CPPUNIT_ASSERT(results == std::vector<bool>(2, false));
 }
 
