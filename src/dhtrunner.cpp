@@ -256,13 +256,13 @@ DhtRunner::run(const Config& config, Context&& context)
 #ifdef OPENDHT_PEER_DISCOVERY
         auto netId = config.dht_config.node_config.network;
         if (config.peer_discovery) {
-            peerDiscovery_->startDiscovery<NodeInsertionPack>(PEER_DISCOVERY_DHT_SERVICE,
-                                                              [this, netId](NodeInsertionPack&& v, SockAddr&& addr) {
-                                                                  addr.setPort(v.port);
-                                                                  if (v.nodeId != dht_->getNodeId() && netId == v.net) {
-                                                                      bootstrap(v.nodeId, addr);
-                                                                  }
-                                                              });
+            const auto nodeId = dht_->getNodeId();
+            peerDiscovery_->startDiscovery<NodeInsertionPack>(
+                PEER_DISCOVERY_DHT_SERVICE, [this, netId, nodeId](NodeInsertionPack&& v, SockAddr&& addr) {
+                    addr.setPort(v.port);
+                    if (v.nodeId != nodeId && netId == v.net)
+                        bootstrap(v.nodeId, addr);
+                });
         }
         if (config.peer_publish) {
             msgpack::sbuffer sbuf_node;
