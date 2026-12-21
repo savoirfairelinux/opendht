@@ -146,7 +146,7 @@ OPENDHT_C_PUBLIC void dht_value_set_push_type(dht_value* value, const char* push
 // callbacks
 typedef bool (*dht_get_cb)(const dht_value* value, void* user_data);
 typedef bool (*dht_value_cb)(const dht_value* value, bool expired, void* user_data);
-/* One-shot completion. Pending operations report false during join or runner deletion. */
+/* One-shot completion. Join and runner deletion finish pending operations, which may report an earlier success. */
 typedef void (*dht_done_cb)(bool ok, void* user_data);
 typedef void (*dht_shutdown_cb)(void* user_data);
 typedef void (*dht_status_cb)(int ipv4_status, int ipv6_status, void* user_data);
