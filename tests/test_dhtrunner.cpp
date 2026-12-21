@@ -1879,4 +1879,63 @@ DhtRunnerTester::testListenMultiValuePartialExpire()
     node1.cancelListen(key, ftoken.get());
 }
 
+void
+DhtRunnerTester::testJoinCallbacksCanUseRunner()
+{
+    dht::DhtRunner::Config config;
+    config.threaded = false;
+    std::vector<bool> results;
+    bool callbackSawStoppedRunner = false;
+    dht::DhtRunner node;
+    node.run(0, config);
+    auto key = dht::InfoHash::get("join-reentrant-operations");
+    auto value = std::make_shared<dht::Value>("pending");
+    node.put(key, value, [&](bool ok) {
+        // These methods take different runner locks and must be callable here.
+        callbackSawStoppedRunner = node.getNodeInfo().ongoing_ops == 0;
+        node.put(key, value, [&](bool ok) { results.push_back(ok); });
+        results.push_back(ok);
+    });
+    node.join();
+    CPPUNIT_ASSERT(callbackSawStoppedRunner);
+    CPPUNIT_ASSERT(results == std::vector<bool>(2, false));
+}
+
+void
+DhtRunnerTester::testJoinDoesNotQueueReentrantInfoRequests()
+{
+    using namespace dht;
+    DhtRunner::Config config;
+    config.threaded = false;
+    unsigned infoCalls = 0;
+    unsigned addressCalls = 0;
+    bool emptyInfo = false;
+    bool emptyAddresses = false;
+    DhtRunner node;
+    node.run(0, config);
+    node.put(InfoHash::get("join-reentrant-info"), Value {"pending"}, [&](bool) {
+        node.getNodeInfo([&](std::shared_ptr<NodeInfo> info) {
+            ++infoCalls;
+            emptyInfo = info && not info->node_id && info->ongoing_ops == 0;
+        });
+        node.getPublicAddress([&](std::vector<SockAddr>&& addresses) {
+            ++addressCalls;
+            emptyAddresses = addresses.empty();
+        });
+    });
+
+    node.join();
+    CPPUNIT_ASSERT_EQUAL(size_t {0}, node.getNodeInfo().ongoing_ops);
+    CPPUNIT_ASSERT_EQUAL(1u, infoCalls);
+    CPPUNIT_ASSERT_EQUAL(1u, addressCalls);
+    CPPUNIT_ASSERT(emptyInfo);
+    CPPUNIT_ASSERT(emptyAddresses);
+
+    node.run(0, config);
+    node.loop();
+    node.join();
+    CPPUNIT_ASSERT_EQUAL(1u, infoCalls);
+    CPPUNIT_ASSERT_EQUAL(1u, addressCalls);
+}
+
 } // namespace test

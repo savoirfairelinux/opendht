@@ -51,6 +51,8 @@ class DhtRunnerTester : public CppUnit::TestFixture
     CPPUNIT_TEST(testJoinCompletesQueuedOperations);
     CPPUNIT_TEST(testListenFailureDoesNotInterruptDispatch);
     CPPUNIT_TEST(testJoinResolvesQueuedListen);
+    CPPUNIT_TEST(testJoinCallbacksCanUseRunner);
+    CPPUNIT_TEST(testJoinDoesNotQueueReentrantInfoRequests);
     CPPUNIT_TEST(testJoinCompletesStartedOperations);
     CPPUNIT_TEST(testShutdownStopCompletesPendingPing);
     CPPUNIT_TEST(testShutdownStopCompletesSignedPutDuringLookup);
@@ -146,6 +148,8 @@ public:
      * Test multithread
      */
     void testMultithread();
+    void testJoinCallbacksCanUseRunner();
+    void testJoinDoesNotQueueReentrantInfoRequests();
 };
 
 } // namespace test
