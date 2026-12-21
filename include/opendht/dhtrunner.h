@@ -518,11 +518,22 @@ public:
 
     std::shared_ptr<PeerDiscovery> getPeerDiscovery() const { return peerDiscovery_; };
 
+    /**
+     * Set the proxy server and push node ID.
+     * If the proxy is enabled, replace the proxy backend, as enableProxy(true) does.
+     */
     void setProxyServer(const std::string& proxy, const std::string& pushNodeId = "");
 
     /**
      * Start or stop the proxy
      * @param proxify if we want to use the proxy
+     *
+     * Replacing or stopping a proxy backend fails its in-flight get, query and
+     * put operations, including those the proxy server already accepted. Their
+     * done callbacks run before this method returns, on the calling thread and
+     * with the runner lock held, so they must not call synchronous DhtRunner
+     * methods. Like setProxyServer(), this method must not be called from a
+     * DHT callback.
      */
     void enableProxy(bool proxify);
 
