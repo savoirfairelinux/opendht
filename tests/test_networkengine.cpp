@@ -786,6 +786,37 @@ NetworkEngineTester::testListenStoppedByCachedValue()
 }
 
 void
+NetworkEngineTester::testListenerCanStopOnExpiration()
+{
+    unsigned firstExpirations = 0;
+    unsigned secondExpirations = 0;
+    Dht node(std::make_unique<TestDatagramSocket>(), Config {});
+    auto key = InfoHash::get("listen-stopped-by-expiration");
+    auto value = std::make_shared<Value>("local");
+    value->id = 42;
+    node.put(key, value, DoneCallback {}, time_point::max(), true);
+
+    auto first = node.listen(key, ValueCallback {[&](const std::vector<Sp<Value>>&, bool expired) {
+                                 if (expired)
+                                     ++firstExpirations;
+                                 return !expired;
+                             }});
+    auto second = node.listen(key, ValueCallback {[&](const std::vector<Sp<Value>>&, bool expired) {
+                                  if (expired)
+                                      ++secondExpirations;
+                                  return true;
+                              }});
+    CPPUNIT_ASSERT(first != 0);
+    CPPUNIT_ASSERT(second != 0);
+
+    CPPUNIT_ASSERT(node.cancelPut(key, value->id));
+    CPPUNIT_ASSERT_EQUAL(1u, firstExpirations);
+    CPPUNIT_ASSERT_EQUAL(1u, secondExpirations);
+    CPPUNIT_ASSERT(!node.cancelListen(key, first));
+    CPPUNIT_ASSERT(node.cancelListen(key, second));
+}
+
+void
 NetworkEngineTester::testGetAndQueryReleaseCallbacksOnEarlyStop()
 {
     for (bool projected : {false, true}) {
