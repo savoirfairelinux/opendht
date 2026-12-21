@@ -308,6 +308,20 @@ class OpenDhtTester(unittest.TestCase):
         with self.assertRaises(ValueError):
             dht.Select().field(999)
 
+    def test_query_calls_falsey_completion(self):
+        results = []
+
+        class Completion:
+            def __bool__(self):
+                return False
+
+            def __call__(self, ok, nodes):
+                results.append((ok, nodes))
+
+        node = dht.DhtRunner()
+        node.query(dht.InfoHash.getRandom(), lambda row: True, Completion())
+        self.assertEqual(results, [(False, [])])
+
     def test_listener_filters(self):
         node = self._run_node(ipv4="127.0.0.1", ipv6="::1")
         peer = self._run_node(ipv4="127.0.0.1", ipv6="::1")
