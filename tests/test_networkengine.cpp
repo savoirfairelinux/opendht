@@ -920,6 +920,47 @@ NetworkEngineTester::testGetAndQueryKeepCallbacksUntilBothSearchesFinish()
 }
 
 void
+NetworkEngineTester::testPingCompletesOnProtocolError()
+{
+    auto socket = std::make_unique<TestDatagramSocket>();
+    auto& wire = *socket;
+    std::vector<bool> results;
+    Dht node(std::move(socket), Config {});
+    auto peer = makeIPv4("127.0.0.2", 5005);
+    node.pingNode(peer, [&](bool ok) { results.push_back(ok); });
+    CPPUNIT_ASSERT_EQUAL(size_t {1}, wire.sends.size());
+    CPPUNIT_ASSERT(results.empty());
+
+    const auto& ping = wire.sends.front().data;
+    ParsedMessage request;
+    request.msgpack_unpack(msgpack::unpack(reinterpret_cast<const char*>(ping.data()), ping.size()).get());
+
+    msgpack::sbuffer buffer;
+    msgpack::packer<msgpack::sbuffer> pk(&buffer);
+    pk.pack_map(4);
+    pk.pack(KEY_R);
+    pk.pack_map(1);
+    pk.pack(KEY_REQ_ID);
+    pk.pack(InfoHash::get("ping-peer"));
+    pk.pack(KEY_E);
+    pk.pack_array(2);
+    pk.pack(DhtProtocolException::NOT_FOUND);
+    pk.pack("ping unavailable");
+    pk.pack(KEY_TID);
+    pk.pack(request.tid);
+    pk.pack(KEY_Y);
+    pk.pack(KEY_E);
+
+    const auto* error = reinterpret_cast<const uint8_t*>(buffer.data());
+    node.periodic(error, buffer.size(), peer, clock::now());
+    CPPUNIT_ASSERT(results == std::vector<bool> {false});
+    CPPUNIT_ASSERT_EQUAL(0u, node.dht(AF_INET).pending_pings);
+    node.periodic(error, buffer.size(), peer, clock::now());
+    node.stop();
+    CPPUNIT_ASSERT(results == std::vector<bool> {false});
+}
+
+void
 NetworkEngineTester::testShutdownCompletesPendingOperations()
 {
     std::vector<bool> results;
