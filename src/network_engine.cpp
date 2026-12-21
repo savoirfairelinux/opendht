@@ -686,6 +686,10 @@ NetworkEngine::process(std::unique_ptr<ParsedMessage>&& msg, const SockAddr& fro
 
         switch (msg->type) {
         case MessageType::Error: {
+            if (req and req->getType() == MessageType::Ping) {
+                req->setExpired();
+                break;
+            }
             if (msg->id and req
                 and ((msg->error_code == DhtProtocolException::NOT_FOUND and req->getType() == MessageType::Refresh)
                      or (msg->error_code == DhtProtocolException::UNAUTHORIZED
