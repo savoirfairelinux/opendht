@@ -118,14 +118,15 @@ cdef inline bool value_callback(shared_ptr[cpp.Value] value, bool expired, void 
 
 cdef inline void done_callback(bool done, cpp.vector[shared_ptr[cpp.Node]]* nodes, void *user_data) noexcept with gil:
     cbs = <object>user_data
-    if 'done' in cbs and cbs['done']:
+    callback = cbs.get('done')
+    if callback is not None:
         node_ids = []
         for n in deref(nodes):
             h = NodeEntry()
             h._v.first = n.get().getId()
             h._v.second = n
             node_ids.append(h)
-        cbs['done'](done, node_ids)
+        callback(done, node_ids)
 
 cdef inline void done_callback_simple(bool done, void *user_data) noexcept with gil:
     cbs = <object>user_data
