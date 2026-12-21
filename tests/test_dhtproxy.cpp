@@ -1155,6 +1155,26 @@ DhtProxyTester::testServerTeardownWithPendingRequests()
 }
 
 void
+DhtProxyTester::testServerTeardownWithPendingStats()
+{
+    dht::DhtRunner::Config config;
+    config.threaded = false;
+    auto node = std::make_shared<dht::DhtRunner>();
+    node->run(0, config);
+
+    dht::ProxyServerConfig serverConfig;
+    serverConfig.port = 0;
+    {
+        dht::DhtProxyServer server(node, serverConfig);
+        CPPUNIT_ASSERT(node->getNodeInfo().ongoing_ops > 0);
+    }
+
+    // The runner dispatches the startup stats callback after the server is gone.
+    node->loop();
+    CPPUNIT_ASSERT_EQUAL(size_t {0}, node->getNodeInfo().ongoing_ops);
+}
+
+void
 DhtProxyTester::testGetAfterListen()
 {
     // Test that get() through proxy returns cached values after listen is synced,

@@ -28,6 +28,7 @@ class DhtProxyTester : public CppUnit::TestFixture
     CPPUNIT_TEST(testFuzzy);
     CPPUNIT_TEST(testShutdownStop);
     CPPUNIT_TEST(testServerTeardownWithPendingRequests);
+    CPPUNIT_TEST(testServerTeardownWithPendingStats);
     CPPUNIT_TEST(testGetAfterListen);
     CPPUNIT_TEST(testListenDuplicatePut);
     CPPUNIT_TEST(testPushMultiValueEditExpire);
@@ -91,6 +92,7 @@ public:
 
     void testShutdownStop();
     void testServerTeardownWithPendingRequests();
+    void testServerTeardownWithPendingStats();
     void testGetAfterListen();
     void testListenDuplicatePut();
     void testPushMultiValueEditExpire();
