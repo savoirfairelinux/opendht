@@ -418,7 +418,7 @@ private:
         std::unique_ptr<asio::system_timer> expireTimer;
         std::unique_ptr<asio::system_timer> expireNotifyTimer;
         Sp<Value> value;
-        PushType type;
+        PushType type {PushType::None};
         std::string topic;
 
         template<typename Packer>
@@ -453,6 +453,8 @@ private:
 
         void msgpack_unpack(const msgpack::object& o);
     };
+    void schedulePermanentPut(const InfoHash& key, Value::Id vid, PermanentPut& put);
+
     struct SearchPuts
     {
         std::map<dht::Value::Id, PermanentPut> puts;

@@ -5,6 +5,8 @@
 
 #include <any>
 #include <mutex>
+#include <set>
+#include <sstream>
 
 #if defined(__clang__)
 #pragma clang diagnostic push
@@ -87,6 +89,69 @@ DhtProxyClientTester::testSetPushNotificationTokenResubscribesWithNewToken()
     CPPUNIT_ASSERT(listener.request->body_.find("true") != std::string::npos);
 #else
     CPPUNIT_ASSERT(true);
+#endif
+}
+
+void
+DhtProxyClientTester::testPermanentPutsFollowTokenChanges()
+{
+#ifdef OPENDHT_PUSH_NOTIFICATIONS
+    // Keep requests queued so the first token can arrive while a PUT is waiting for its ID.
+    DhtProxyClient client({}, {}, [] {}, "", "OpenDHT-Test", "device", "", "", "huawei");
+    client.httpContext_.stop();
+    client.httpClientThread_.join();
+    client.proxyUrl_ = "http://127.0.0.1:8080";
+    client.statusIpv4_ = NodeStatus::Connected;
+    auto key = InfoHash::get("proxy-rotate-put");
+    auto complete = [](std::shared_ptr<dht::http::Request> request, Value::Id id) {
+        request->response_.status_code = 200;
+        request->response_.body = "{\"id\":\"" + std::to_string(id) + "\"}";
+        request->terminate({});
+    };
+    Value existing {"existing"};
+    existing.id = 42;
+    client.put(key, std::move(existing), DoneCallback {}, time_point::max(), true);
+    CPPUNIT_ASSERT_EQUAL(size_t {1}, client.requests_.size());
+    Json::Value initial;
+    std::istringstream(client.requests_.begin()->second->body_) >> initial;
+    CPPUNIT_ASSERT(initial["permanent"].asBool());
+    complete(client.requests_.begin()->second, 42);
+    client.put(key, Value {"pending"}, DoneCallback {}, time_point::max(), true);
+    CPPUNIT_ASSERT_EQUAL(size_t {1}, client.requests_.size());
+    auto pending = client.requests_.begin()->second;
+
+    // Completing configuration without a token cannot register a push destination.
+    client.setPushNotificationTopic("cx.ring");
+    client.setPushNotificationToken("");
+    CPPUNIT_ASSERT_EQUAL(size_t {1}, client.requests_.size());
+    client.setPushNotificationToken("first-token");
+    client.setPushNotificationToken("first-token");
+    CPPUNIT_ASSERT_EQUAL(size_t {2}, client.requests_.size());
+    complete(pending, 43);
+
+    std::set<std::string> ids;
+    CPPUNIT_ASSERT_EQUAL(size_t {2}, client.requests_.size());
+    for (const auto& [id, request] : client.requests_) {
+        Json::Value body;
+        std::istringstream(request->body_) >> body;
+        ids.insert(body["id"].asString());
+        const auto& route = body["permanent"];
+        CPPUNIT_ASSERT_EQUAL(std::string("huawei"), route["platform"].asString());
+        CPPUNIT_ASSERT_EQUAL(std::string("first-token"), route["key"].asString());
+        CPPUNIT_ASSERT_EQUAL(std::string("cx.ring"), route["topic"].asString());
+    }
+    CPPUNIT_ASSERT((ids == std::set<std::string> {"42", "43"}));
+    complete(client.requests_.begin()->second, 42);
+    complete(client.requests_.begin()->second, 43);
+
+    CPPUNIT_ASSERT(client.cancelPut(key, 43));
+    client.setPushNotificationToken("rotated-token");
+    CPPUNIT_ASSERT_EQUAL(size_t {1}, client.requests_.size());
+    Json::Value refreshed;
+    std::istringstream(client.requests_.begin()->second->body_) >> refreshed;
+    CPPUNIT_ASSERT_EQUAL(std::string("42"), refreshed["id"].asString());
+    CPPUNIT_ASSERT_EQUAL(std::string("rotated-token"), refreshed["permanent"]["key"].asString());
+    CPPUNIT_ASSERT_EQUAL(std::string("huawei"), refreshed["permanent"]["platform"].asString());
 #endif
 }
 

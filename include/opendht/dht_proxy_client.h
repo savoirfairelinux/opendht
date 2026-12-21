@@ -52,6 +52,7 @@ public:
     virtual void setPushNotificationTopic(const std::string& topic) override
     {
 #ifdef OPENDHT_PUSH_NOTIFICATIONS
+        std::lock_guard lock(searchLock_);
         notificationTopic_ = topic;
 #else
         (void) topic;
@@ -61,6 +62,7 @@ public:
     virtual void setPushNotificationPlatform(const std::string& platform) override
     {
 #ifdef OPENDHT_PUSH_NOTIFICATIONS
+        std::lock_guard lock(searchLock_);
         platform_ = platform;
 #else
         (void) platform;
@@ -347,7 +349,9 @@ private:
                            const size_t token,
                            std::shared_ptr<OperationState> opstate);
 
+    struct PermanentPut;
     void doPut(const InfoHash&, Sp<Value>, DoneCallbackSimple, time_point created, bool permanent);
+    void refreshPut(const InfoHash& key, PermanentPut& put);
     void handleRefreshPut(const asio::error_code& ec, InfoHash key, Value::Id id);
 
     /**
@@ -452,7 +456,7 @@ private:
     std::string notificationTopic_ {};
 
     /**
-     * Platform for push notifications (supported android, ios, unifiedpush)
+     * Platform for push notifications (android, ios, unifiedpush, huawei)
      */
     std::string platform_
 #ifdef __ANDROID__

@@ -10,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <fstream>
 #include <functional>
 #include <future>
 #include <map>
@@ -2064,5 +2065,98 @@ DhtProxyTester::testPushPlatformSetAfterStart()
     CPPUNIT_ASSERT_EQUAL(GORUSH_PLATFORM_ANDROID, platforms.front());
 #endif
 }
+
+#ifdef OPENDHT_PUSH_NOTIFICATIONS
+void
+DhtProxyTester::testPermanentPutPushRefresh()
+{
+    checkPermanentPutRenewal("old-token");
+}
+
+void
+DhtProxyTester::testPermanentPutLateToken()
+{
+    checkPermanentPutRenewal({});
+}
+
+void
+DhtProxyTester::checkPermanentPutRenewal(const std::string& initialToken)
+{
+    std::promise<Json::Value> received;
+    auto renewal = received.get_future();
+    uint16_t pushPort = 1024 + (std::rand() % (65535 - 1024));
+    PushGateway gateway(pushPort, [&](const Json::Value& notification) { received.set_value(notification); });
+    dht::ProxyServerConfig config;
+    config.port = 1024 + (std::rand() % (65535 - 1024));
+    config.pushServer = "127.0.0.1:" + std::to_string(pushPort);
+    config.bundleId = "cx.ring";
+    config.persistStatePath = "proxy-refresh-" + dht::InfoHash::getRandom().toString();
+    serverProxy = std::make_unique<dht::DhtProxyServer>(nodeProxy, config);
+    const auto key = dht::InfoHash::get("permanent-refresh");
+    const auto url = "http://127.0.0.1:" + std::to_string(config.port) + "/key/" + key.toString();
+    dht::Value value {"persistent"};
+    value.id = 42;
+    auto put = value.toJson();
+    Json::Value destination;
+    destination["key"] = initialToken;
+    destination["client_id"] = "device";
+    destination["session_id"] = "session";
+    destination["platform"] = "huawei";
+    destination["topic"] = "";
+    put["permanent"] = initialToken.empty() ? Json::Value(true) : destination;
+    postJson(*serverProxy, url, put, 200);
+
+    // Same value, device, session and provider. Only the token changes.
+    destination["key"] = "new-token";
+    put["permanent"] = destination;
+    postJson(*serverProxy, url, put, 200);
+
+    // An id-less retry of the same content must refresh the same lease too.
+    put.removeMember("id");
+    auto refreshed = postJson(*serverProxy, url, put, 200);
+    CPPUNIT_ASSERT_EQUAL(std::string("42"), refreshed["id"].asString());
+    serverProxy.reset();
+
+    // Advance the persisted lease into the renewal window instead of waiting 16 hours.
+    std::string savedTopic;
+    {
+        std::ifstream input(config.persistStatePath, std::ios::binary);
+        std::string bytes(std::istreambuf_iterator<char>(input), {});
+        input.close();
+        auto state = msgpack::unpack(bytes.data(), bytes.size());
+        auto puts = dht::findMapValue(state.get(), "puts");
+        CPPUNIT_ASSERT(puts && puts->type == msgpack::type::MAP && puts->via.map.size == 1);
+        auto& search = puts->via.map.ptr[0].val;
+        CPPUNIT_ASSERT(search.type == msgpack::type::ARRAY && search.via.array.size == 1);
+        auto& values = search.via.array.ptr[0];
+        CPPUNIT_ASSERT(values.type == msgpack::type::MAP && values.via.map.size == 1);
+        auto& lease = values.via.map.ptr[0].val;
+        if (auto topic = dht::findMapValue(lease, "top"))
+            savedTopic = topic->as<std::string>();
+        auto expiry = dht::findMapValue(lease, "exp");
+        CPPUNIT_ASSERT(expiry);
+        using Clock = std::chrono::system_clock;
+        *expiry = msgpack::object(Clock::to_time_t(Clock::now() + 1h));
+        std::ofstream output(config.persistStatePath, std::ios::binary);
+        msgpack::pack(output, state.get());
+    }
+    serverProxy = std::make_unique<dht::DhtProxyServer>(nodeProxy, config);
+    auto status = renewal.wait_for(5s);
+    serverProxy.reset();
+    std::remove(config.persistStatePath.c_str());
+    CPPUNIT_ASSERT(status == std::future_status::ready);
+    auto notification = renewal.get();
+    CPPUNIT_ASSERT_EQUAL(GORUSH_PLATFORM_HUAWEI, notification["platform"].asInt());
+    CPPUNIT_ASSERT_EQUAL(std::string("new-token"), notification["tokens"][0].asString());
+    CPPUNIT_ASSERT_EQUAL(std::string("normal"), notification["priority"].asString());
+    Json::Value data;
+    std::istringstream(notification["huawei_data"].asString()) >> data;
+    CPPUNIT_ASSERT_EQUAL(std::string("device"), data["to"].asString());
+    CPPUNIT_ASSERT_EQUAL(std::string("session"), data["s"].asString());
+    CPPUNIT_ASSERT_EQUAL(std::string("42"), data["vid"].asString());
+    CPPUNIT_ASSERT_EQUAL(key.toString(), data["timeout"].asString());
+    CPPUNIT_ASSERT_EQUAL(config.bundleId, savedTopic);
+}
+#endif
 
 } // namespace test

@@ -36,6 +36,10 @@ class DhtProxyTester : public CppUnit::TestFixture
     CPPUNIT_TEST(testPushRefreshAfterEditKeepsLatest);
     CPPUNIT_TEST(testPushPlatformFollowsResubscribe);
     CPPUNIT_TEST(testPushPlatformSetAfterStart);
+#ifdef OPENDHT_PUSH_NOTIFICATIONS
+    CPPUNIT_TEST(testPermanentPutPushRefresh);
+    CPPUNIT_TEST(testPermanentPutLateToken);
+#endif
     CPPUNIT_TEST_SUITE_END();
 
 public:
@@ -106,8 +110,15 @@ public:
      * by its next subscriptions.
      */
     void testPushPlatformSetAfterStart();
+#ifdef OPENDHT_PUSH_NOTIFICATIONS
+    void testPermanentPutPushRefresh();
+    void testPermanentPutLateToken();
+#endif
 
 private:
+#ifdef OPENDHT_PUSH_NOTIFICATIONS
+    void checkPermanentPutRenewal(const std::string& initialToken);
+#endif
     dht::DhtRunner::Config clientConfig {};
     dht::DhtRunner nodePeer;
     dht::DhtRunner nodeClient;
