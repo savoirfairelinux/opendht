@@ -471,8 +471,8 @@ DhtRunner::join()
     {
         std::lock_guard lck(dht_mtx);
         running = State::Idle;
+        cv.notify_all();
     }
-    cv.notify_all();
 }
 
 SockAddr
