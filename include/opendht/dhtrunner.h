@@ -509,9 +509,9 @@ public:
     /**
      * Stop the node and wait for all threads to terminate.
      * The node is reset to its default state. The DHT can then be run again with @run().
-     * Pending get, query, put, and bootstrap done callbacks report failure on
-     * the joining thread before this method returns. Underlying operations may
-     * already have reached a peer. The destructor also calls join().
+     * Pending get, query, put, and bootstrap done callbacks run on the joining
+     * thread before this method returns. Operations interrupted by join report
+     * failure unless part of the operation already succeeded. The destructor also calls join().
      * No DHT callbacks will run after this method returns.
      * Calling this method is optional. It allows to ensure the destructor won't block.
      * This method is unable to be called from a DHT callback.
