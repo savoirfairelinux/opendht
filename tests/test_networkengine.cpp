@@ -81,11 +81,17 @@ static constexpr size_t TEST_MTU {1280};
 class TestDatagramSocket : public net::DatagramSocket
 {
 public:
-    TestDatagramSocket()
+    explicit TestDatagramSocket(bool ipv6 = false)
+        : ipv6_(ipv6)
     {
         bound_.setFamily(AF_INET);
         bound_.setLoopback();
         bound_.setPort(4222);
+        if (ipv6_) {
+            bound6_.setFamily(AF_INET6);
+            bound6_.setLoopback();
+            bound6_.setPort(4222);
+        }
     }
 
     int sendTo(const SockAddr& dest, const uint8_t* data, size_t size, bool replied) override
@@ -95,11 +101,10 @@ public:
     }
 
     bool hasIPv4() const override { return true; }
-    bool hasIPv6() const override { return false; }
+    bool hasIPv6() const override { return ipv6_; }
     const SockAddr& getBoundRef(sa_family_t family = AF_UNSPEC) const override
     {
-        (void) family;
-        return bound_;
+        return family == AF_INET6 && ipv6_ ? bound6_ : bound_;
     }
     void stop() override {}
 
@@ -112,6 +117,10 @@ public:
 
     SockAddr bound_;
     std::vector<SentPacket> sends {};
+
+private:
+    const bool ipv6_;
+    SockAddr bound6_;
 };
 
 static Blob
@@ -665,6 +674,40 @@ NetworkEngineTester::testUnauthorizedListenFlushClearsListenState()
     CPPUNIT_ASSERT(listenStatusIt != searchNodePtr->listenStatus.end());
     CPPUNIT_ASSERT(!listenStatusIt->second.req);
     CPPUNIT_ASSERT(!listenStatusIt->second.refresh);
+}
+
+void
+NetworkEngineTester::testFailedListenReleasesListeners()
+{
+    Config config;
+    config.max_searches = 1;
+    const auto key = InfoHash::get("failed-listen");
+    const auto value = std::make_shared<Value>("value");
+    unsigned calls = 0;
+
+    // The first search fails, or the second one fails after the first registered a listener.
+    for (bool ipv4Registered : {false, true}) {
+        Dht node(std::make_unique<TestDatagramSocket>(true), config);
+        if (ipv4Registered) {
+            node.search(key, AF_INET);
+            node.search(InfoHash::get("full IPv6 search table"), AF_INET6);
+        } else {
+            node.search(InfoHash::get("full IPv4 search table"), AF_INET);
+        }
+
+        ValueCallback listener = [&](const std::vector<Sp<Value>>&, bool) {
+            ++calls;
+            return true;
+        };
+        CPPUNIT_ASSERT_THROW(node.listen(key, std::move(listener)), DhtException);
+        CPPUNIT_ASSERT(node.listeners.empty());
+        CPPUNIT_ASSERT(node.store.at(key).local_listeners.empty());
+        auto search = node.searches(AF_INET).find(key);
+        if (search != node.searches(AF_INET).end())
+            for (auto& entry : search->second->listeners)
+                entry.second.get_cb({value}, false);
+        CPPUNIT_ASSERT_EQUAL(0u, calls);
+    }
 }
 
 void
