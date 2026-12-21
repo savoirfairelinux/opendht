@@ -343,6 +343,9 @@ NetworkEngine::clear(bool completePings)
             request.second->setExpired();
         else
             request.second->cancel();
+    }
+    // Expiring a node also expires its other requests. Settle them first.
+    for (auto& request : pending) {
         request.second->node->setExpired();
     }
 }
