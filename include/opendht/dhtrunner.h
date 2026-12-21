@@ -437,6 +437,7 @@ public:
                            unsigned* cached_return,
                            unsigned* incoming_return) const;
     NodeInfo getNodeInfo() const;
+    /** During join(), calls the callback immediately with default node information. */
     void getNodeInfo(std::function<void(std::shared_ptr<NodeInfo>)>);
 
     std::vector<unsigned> getNodeMessageStats(bool in = false) const;
@@ -447,6 +448,7 @@ public:
     std::string getSearchLog(const InfoHash&, sa_family_t af = AF_UNSPEC) const;
     std::vector<SockAddr> getPublicAddress(sa_family_t af = AF_UNSPEC) const;
     std::vector<std::string> getPublicAddressStr(sa_family_t af = AF_UNSPEC) const;
+    /** During join(), calls the callback immediately with an empty list. */
     void getPublicAddress(std::function<void(std::vector<SockAddr>&&)>, sa_family_t af = AF_UNSPEC);
 
     // securedht methods
@@ -588,6 +590,7 @@ private:
     void queueOperation(DoneCallback cb,
                         std::function<void(SecureDht&, const DoneCallback&)> start,
                         bool priority = false);
+    void queuePriority(std::function<void(SecureDht&)> work);
 
     /** DHT instance */
     std::unique_ptr<SecureDht> dht_;

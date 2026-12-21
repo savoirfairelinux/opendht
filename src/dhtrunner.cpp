@@ -376,6 +376,16 @@ DhtRunner::queueOperation(DoneCallback cb, std::function<void(SecureDht&, const 
     cv.notify_all();
 }
 
+void
+DhtRunner::queuePriority(std::function<void(SecureDht&)> work)
+{
+    std::lock_guard lock(storage_mtx);
+    if (running == State::Joining)
+        return;
+    pending_ops_prio.emplace(std::move(work));
+    cv.notify_all();
+}
+
 bool
 DhtRunner::checkShutdown()
 {
@@ -608,14 +618,12 @@ DhtRunner::registerInsecureType(const ValueType& type)
 void
 DhtRunner::importValues(const std::vector<ValuesExport>& values)
 {
-    {
-        std::lock_guard lck(dht_mtx);
-        dht_->importValues(values);
-    }
+    std::lock_guard lock(dht_mtx);
+    if (not dht_ || running == State::Joining)
+        return;
+    dht_->importValues(values);
     // Recompute the runner wakeup after import schedules value expirations.
-    std::lock_guard lck(storage_mtx);
-    pending_ops_prio.emplace([](SecureDht&) {});
-    cv.notify_all();
+    queuePriority([](SecureDht&) {});
 }
 
 unsigned
@@ -659,8 +667,14 @@ DhtRunner::getNodeInfo() const
 void
 DhtRunner::getNodeInfo(std::function<void(std::shared_ptr<NodeInfo>)> cb)
 {
-    std::lock_guard lck(storage_mtx);
-    ongoing_ops++;
+    if (not cb)
+        return;
+    std::unique_lock lock(storage_mtx);
+    if (running == State::Joining) {
+        lock.unlock();
+        cb(std::make_shared<NodeInfo>());
+        return;
+    }
     pending_ops_prio.emplace([cb = std::move(cb), this](SecureDht& dht) {
         auto sinfo = std::make_shared<NodeInfo>();
         *sinfo = dht.getNodeInfo();
@@ -668,6 +682,7 @@ DhtRunner::getNodeInfo(std::function<void(std::shared_ptr<NodeInfo>)> cb)
         cb(std::move(sinfo));
         opEnded();
     });
+    ongoing_ops++;
     cv.notify_all();
 }
 
@@ -728,12 +743,19 @@ DhtRunner::getPublicAddressStr(sa_family_t af) const
 void
 DhtRunner::getPublicAddress(std::function<void(std::vector<SockAddr>&&)> cb, sa_family_t af)
 {
-    std::lock_guard lck(storage_mtx);
-    ongoing_ops++;
+    if (not cb)
+        return;
+    std::unique_lock lock(storage_mtx);
+    if (running == State::Joining) {
+        lock.unlock();
+        cb({});
+        return;
+    }
     pending_ops_prio.emplace([cb = std::move(cb), this, af](SecureDht& dht) {
         cb(dht.getPublicAddress(af));
         opEnded();
     });
+    ongoing_ops++;
     cv.notify_all();
 }
 
@@ -1017,27 +1039,21 @@ DhtRunner::putEncrypted(
 void
 DhtRunner::bootstrap(const std::string& host, const std::string& service)
 {
-    std::lock_guard lck(storage_mtx);
-    pending_ops_prio.emplace([host, service](SecureDht& dht) mutable { dht.addBootstrap(host, service); });
-    cv.notify_all();
+    queuePriority([host, service](SecureDht& dht) { dht.addBootstrap(host, service); });
 }
 
 void
 DhtRunner::bootstrap(const std::string& hostService)
 {
-    std::lock_guard lck(storage_mtx);
     auto [h, s] = splitPort(hostService);
-    pending_ops_prio.emplace(
+    queuePriority(
         [host = std::string(h), service = std::string(s)](SecureDht& dht) { dht.addBootstrap(host, service); });
-    cv.notify_all();
 }
 
 void
 DhtRunner::clearBootstrap()
 {
-    std::lock_guard lck(storage_mtx);
-    pending_ops_prio.emplace([](SecureDht& dht) mutable { dht.clearBootstrap(); });
-    cv.notify_all();
+    queuePriority([](SecureDht& dht) { dht.clearBootstrap(); });
 }
 
 void
@@ -1102,15 +1118,13 @@ DhtRunner::bootstrap(std::vector<NodeExport> nodes)
 void
 DhtRunner::connectivityChanged()
 {
-    std::lock_guard lck(storage_mtx);
-    pending_ops_prio.emplace([=](SecureDht& dht) {
+    queuePriority([=](SecureDht& dht) {
         dht.connectivityChanged();
 #ifdef OPENDHT_PEER_DISCOVERY
         if (peerDiscovery_)
             peerDiscovery_->connectivityChanged();
 #endif
     });
-    cv.notify_all();
 }
 
 void
@@ -1167,11 +1181,8 @@ DhtRunner::enableProxy_(bool proxify)
             config_.server_ca,
             config_.client_identity,
             [this] {
-                if (config_.threaded) {
-                    std::lock_guard lck(storage_mtx);
-                    pending_ops_prio.emplace([](SecureDht&) {});
-                    cv.notify_all();
-                }
+                if (config_.threaded)
+                    queuePriority([](SecureDht&) {});
             },
             config_.proxy_server,
             config_.proxy_user_agent,
