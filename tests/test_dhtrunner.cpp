@@ -699,6 +699,33 @@ DhtRunnerTester::testPutReleasesDoneCallbackBeforeShutdown()
 }
 
 void
+DhtRunnerTester::testRejectedLookupReleasesResultCallback()
+{
+    dht::DhtRunner node;
+    auto key = dht::InfoHash::get("rejected-lookup");
+    for (bool query : {false, true}) {
+        auto capture = std::make_shared<int>();
+        std::weak_ptr<int> lifetime = capture;
+        auto result = [capture = std::move(capture)](const auto&) { return bool(capture); };
+        unsigned doneCalls = 0;
+        bool released = false;
+        bool succeeded = true;
+        dht::DoneCallback done = [&](bool ok, const auto&) {
+            ++doneCalls;
+            released = lifetime.expired();
+            succeeded = ok;
+        };
+        if (query)
+            node.query(key, std::move(result), std::move(done));
+        else
+            node.get(key, dht::GetCallback {std::move(result)}, std::move(done));
+        CPPUNIT_ASSERT_EQUAL(1u, doneCalls);
+        CPPUNIT_ASSERT(!succeeded);
+        CPPUNIT_ASSERT(released);
+    }
+}
+
+void
 DhtRunnerTester::testJoinCompletesQueuedOperations()
 {
     using namespace dht;
