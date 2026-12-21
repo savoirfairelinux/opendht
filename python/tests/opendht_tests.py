@@ -535,6 +535,94 @@ class OpenDhtTester(unittest.TestCase):
                 peer.join()
         """, timeout=15)
 
+    def test_blocking_operations_on_stopped_runner(self):
+        self._run_binding_script("""
+            from unittest import TestCase
+            check = TestCase()
+            key = dht.InfoHash.getRandom()
+            for started in (False, True):
+                node = dht.DhtRunner()
+                if started:
+                    node.run(ipv4="127.0.0.1", ipv6="::1")
+                    node.join()
+                check.assertEqual(node.get(key), [])
+                check.assertEqual(node.query(key), [])
+                check.assertFalse(node.put(key, dht.Value(b"value")))
+                check.assertFalse(node.putSigned(key, dht.Value(b"value")))
+                check.assertFalse(node.putEncrypted(key, dht.Value(b"value"), dht.PkId.getRandom()))
+                check.assertFalse(node.ping(dht.SockAddr()))
+        """)
+
+    def test_join_completes_pending_operations(self):
+        self._run_binding_script("""
+            import gc
+            import socket
+            import threading
+            import time
+            import weakref
+            from unittest import TestCase
+            check = TestCase()
+            class Callback:
+                def __init__(self, result=None):
+                    self.calls = []
+                    self.result = result
+                def __call__(self, *args):
+                    self.calls.append(args)
+                    return self.result
+            # A bound UDP socket that never replies keeps the node connecting,
+            # so the runner holds regular operations in its queue.
+            silent = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            silent.bind(("127.0.0.1", 0))
+            silent_addr = dht.SockAddr.resolve("127.0.0.1", str(silent.getsockname()[1]))[0]
+            connecting = threading.Event()
+            def on_status(ipv4, ipv6):
+                if ipv4 == dht.NodeStatus.Connecting:
+                    connecting.set()
+            blocking = {}
+            def run_blocking(name, operation):
+                blocking[name] = operation()
+            node = dht.DhtRunner()
+            node.setOnStatusChanged(on_status)
+            try:
+                node.run(ipv4="127.0.0.1", ipv6="::1")
+                values, get_done = Callback(True), Callback()
+                put_done, ping_done, shutdown_done = Callback(), Callback(), Callback()
+                node.ping(silent_addr, done_cb=ping_done)
+                check.assertTrue(connecting.wait(5))
+                node.get(dht.InfoHash.getRandom(), get_cb=values, done_cb=get_done)
+                node.put(dht.InfoHash.getRandom(), dht.Value(b"pending"), done_cb=put_done)
+                threads = [
+                    threading.Thread(target=run_blocking, args=item) for item in (
+                        ("get", lambda: node.get(dht.InfoHash.getRandom())),
+                        ("query", lambda: node.query(dht.InfoHash.getRandom())),
+                        ("put", lambda: node.put(dht.InfoHash.getRandom(), dht.Value(b"blocking"))),
+                        ("ping", lambda: node.ping(silent_addr)),
+                    )
+                ]
+                for thread in threads:
+                    thread.start()
+                time.sleep(0.1)
+                node.shutdown(shutdown_done)
+                node.join()
+                for thread in threads:
+                    thread.join(5)
+                    check.assertFalse(thread.is_alive())
+                check.assertEqual(blocking, {"get": [], "query": [], "put": False, "ping": False})
+                check.assertEqual(values.calls, [])
+                check.assertEqual(get_done.calls, [(False, [])])
+                check.assertEqual(put_done.calls, [(False, [])])
+                check.assertEqual(ping_done.calls, [(False,)])
+
+                callbacks = [weakref.ref(callback) for callback in
+                             (values, get_done, put_done, ping_done, shutdown_done)]
+                del values, get_done, put_done, ping_done, shutdown_done
+                gc.collect()
+                check.assertEqual([callback() for callback in callbacks], [None] * len(callbacks))
+            finally:
+                node.join()
+                silent.close()
+        """, timeout=20)
+
     def test_value_type_lifetime(self):
         self._run_binding_script("""
             import gc
