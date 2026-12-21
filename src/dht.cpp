@@ -1001,11 +1001,7 @@ Dht::listen(const InfoHash& id, ValueCallback cb, Value::Filter f, Where where)
 
     size_t token4 = 0;
     size_t token6 = 0;
-    try {
-        token4 = Dht::listenTo(id, AF_INET, gcb, filter, query);
-        token6 = token4 == 0 ? 0 : Dht::listenTo(id, AF_INET6, gcb, filter, query);
-    } catch (...) {
-        // Release the listeners registered before a search could not be created.
+    auto cancelRegistered = [&] {
         if (tokenlocal)
             st->second.cancelListen(tokenlocal);
         if (token4) {
@@ -1013,10 +1009,23 @@ Dht::listen(const InfoHash& id, ValueCallback cb, Value::Filter f, Where where)
             if (sr != dht4.searches.end())
                 sr->second->cancelListen(token4, scheduler);
         }
+    };
+    // listenTo() returns 0 for a family without a socket, or when the callback
+    // stops on cached values. Only the latter, or no family at all, is a failure.
+    bool failed = false;
+    try {
+        token4 = Dht::listenTo(id, AF_INET, gcb, filter, query);
+        failed = token4 == 0 and isRunning(AF_INET);
+        if (not failed) {
+            token6 = Dht::listenTo(id, AF_INET6, gcb, filter, query);
+            failed = (token6 == 0 and isRunning(AF_INET6)) or (token4 == 0 and token6 == 0);
+        }
+    } catch (...) {
+        cancelRegistered();
         throw;
     }
-    if (token6 == 0 && st != store.end()) {
-        st->second.cancelListen(tokenlocal);
+    if (failed) {
+        cancelRegistered();
         return 0;
     }
 
