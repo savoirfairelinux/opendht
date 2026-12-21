@@ -349,6 +349,7 @@ DhtRunner::queueOperation(DoneCallback cb, std::function<void(SecureDht&, const 
     std::unique_lock lock(storage_mtx);
     if (running != State::Running) {
         lock.unlock();
+        start = {};
         if (cb)
             cb(false, {});
         return;
