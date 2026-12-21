@@ -34,6 +34,7 @@ class NetworkEngineTester : public CppUnit::TestFixture
     CPPUNIT_TEST(testGetAndQueryReleaseCallbacksOnEarlyStop);
     CPPUNIT_TEST(testGetAndQueryKeepCallbacksUntilBothSearchesFinish);
     CPPUNIT_TEST(testPingCompletesOnProtocolError);
+    CPPUNIT_TEST(testDestructionCancelsRequestsSharingANode);
     CPPUNIT_TEST(testShutdownCompletesPendingOperations);
     CPPUNIT_TEST(testShutdownWaitsForFinalAnnounces);
 #endif
@@ -67,6 +68,7 @@ public:
     void testGetAndQueryReleaseCallbacksOnEarlyStop();
     void testGetAndQueryKeepCallbacksUntilBothSearchesFinish();
     void testPingCompletesOnProtocolError();
+    void testDestructionCancelsRequestsSharingANode();
     void testShutdownCompletesPendingOperations();
     void testShutdownWaitsForFinalAnnounces();
 #endif
