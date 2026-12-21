@@ -1093,6 +1093,7 @@ DhtProxyTester::testServerTeardownWithPendingRequests()
     node->run(0, config);
     auto key = dht::InfoHash::get("server-teardown-pending-requests");
     node->put(key, dht::Value("local"));
+    node->loop();
 
     uint16_t port;
     {
@@ -1103,7 +1104,7 @@ DhtProxyTester::testServerTeardownWithPendingRequests()
     dht::ProxyServerConfig serverConfig;
     serverConfig.port = port;
     auto server = std::make_unique<dht::DhtProxyServer>(node, serverConfig);
-    // Store the value and run the startup statistics request while the server exists.
+    // Run the startup statistics request while the server exists.
     node->loop();
     const auto pendingOps = node->getNodeInfo().ongoing_ops;
 
@@ -1121,9 +1122,23 @@ DhtProxyTester::testServerTeardownWithPendingRequests()
                              "Content-Length: "
                            + std::to_string(body.size()) + "\r\n\r\n" + body;
     asio::io_context io;
-    asio::ip::tcp::socket getSocket(io), putSocket(io);
-    getSocket.connect({asio::ip::address_v4::loopback(), port});
-    putSocket.connect({asio::ip::address_v4::loopback(), port});
+    const asio::ip::tcp::endpoint endpoint(asio::ip::address_v4::loopback(), port);
+    auto connect = [&] {
+        const auto deadline = std::chrono::steady_clock::now() + 10s;
+        // The proxy opens its acceptor on the server thread.
+        for (;;) {
+            asio::ip::tcp::socket socket(io);
+            asio::error_code error;
+            socket.connect(endpoint, error);
+            if (not error)
+                return socket;
+            if (error != asio::error::connection_refused or std::chrono::steady_clock::now() >= deadline)
+                throw asio::system_error(error);
+            std::this_thread::sleep_for(10ms);
+        }
+    };
+    auto getSocket = connect();
+    auto putSocket = connect();
     auto split = requests.find("POST ");
     asio::write(getSocket, asio::buffer(requests.substr(0, split)));
     asio::write(putSocket, asio::buffer(requests.substr(split)));
