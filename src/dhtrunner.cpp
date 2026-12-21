@@ -866,9 +866,21 @@ DhtRunner::listen(InfoHash hash, ValueCallback vcb, Value::Filter f, Where w)
         ret_token->set_value(0);
         return ret_token->get_future();
     }
-    pending_ops.emplace([=](SecureDht& dht) mutable {
-        ret_token->set_value(dht.listen(hash, std::move(vcb), std::move(f), std::move(w)));
-    });
+    pending_ops.emplace(
+        [=](SecureDht& dht) mutable {
+            size_t token = 0;
+            try {
+                token = dht.listen(hash, std::move(vcb), std::move(f), std::move(w));
+            } catch (const std::exception& e) {
+                if (logger_)
+                    logger_->error("DHT listen failed: {}", e.what());
+            } catch (...) {
+                if (logger_)
+                    logger_->error("DHT listen failed");
+            }
+            ret_token->set_value(token);
+        },
+        [ret_token](bool, const std::vector<Sp<Node>>&) { ret_token->set_value(0); });
     cv.notify_all();
     return ret_token->get_future();
 }
