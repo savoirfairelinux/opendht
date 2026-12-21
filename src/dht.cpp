@@ -120,7 +120,7 @@ Dht::shutdown(ShutdownCallback cb, bool force)
     };
 
     for (auto& str : store)
-        *remaining += maintainStorage(str, true, str_donecb);
+        maintainStorage(str, true, str_donecb, remaining.get());
 
     if (logger_)
         logger_->warn("Shutting down node: after storage, {} ops", *remaining);
@@ -2224,11 +2224,13 @@ Dht::dataPersistence(InfoHash id)
     }
 }
 
-size_t
-Dht::maintainStorage(decltype(store)::value_type& storage, bool force, const DoneCallback& donecb)
+void
+Dht::maintainStorage(decltype(store)::value_type& storage,
+                     bool force,
+                     const DoneCallback& donecb,
+                     size_t* pendingAnnounces)
 {
     const auto& now = scheduler.time();
-    size_t announce_per_af = 0;
 
     auto maintain = [&](sa_family_t af) {
         bool want = true;
@@ -2239,8 +2241,9 @@ Dht::maintainStorage(decltype(store)::value_type& storage, bool force, const Don
                     const auto& vt = getType(value.data->type);
                     if (force || value.created + vt.expiration > now + MAX_STORAGE_MAINTENANCE_EXPIRE_TIME) {
                         // gotta put that value there
+                        if (pendingAnnounces)
+                            ++*pendingAnnounces;
                         announce(storage.first, af, value.data, donecb, value.created);
-                        ++announce_per_af;
                     }
                 }
                 want = false;
@@ -2257,8 +2260,6 @@ Dht::maintainStorage(decltype(store)::value_type& storage, bool force, const Don
         total_store_size += diff.size_diff;
         total_values += diff.values_diff;
     }
-
-    return announce_per_af;
 }
 
 time_point

@@ -484,7 +484,10 @@ private:
      * nodes.
      */
     void dataPersistence(InfoHash id);
-    size_t maintainStorage(decltype(store)::value_type&, bool force = false, const DoneCallback& donecb = {});
+    void maintainStorage(decltype(store)::value_type&,
+                         bool force = false,
+                         const DoneCallback& donecb = {},
+                         size_t* pendingAnnounces = nullptr);
 
     // Buckets
     Kad& dht(sa_family_t af) { return af == AF_INET ? dht4 : dht6; }
