@@ -961,6 +961,26 @@ NetworkEngineTester::testPingCompletesOnProtocolError()
 }
 
 void
+NetworkEngineTester::testDestructionCancelsRequestsSharingANode()
+{
+    Scheduler scheduler;
+    std::mt19937_64 rd(42);
+    auto myid = InfoHash::get("shared-ping-node");
+    int onNewNodeCalls = 0;
+    unsigned expirations = 0;
+    auto peer = std::make_shared<Node>(InfoHash {}, makeIPv4("127.0.0.2", 5005), rd);
+    auto onExpired = [&](const net::Request&, bool) { ++expirations; };
+    {
+        auto engine = makeEngine(std::make_unique<TestDatagramSocket>(), scheduler, myid, rd, onNewNodeCalls);
+        engine.sendPing(peer, {}, onExpired);
+        engine.sendPing(peer, {}, onExpired);
+        CPPUNIT_ASSERT_EQUAL(size_t {2}, peer->getPendingMessageCount());
+    }
+    CPPUNIT_ASSERT_EQUAL(size_t {0}, peer->getPendingMessageCount());
+    CPPUNIT_ASSERT_EQUAL(0u, expirations);
+}
+
+void
 NetworkEngineTester::testShutdownCompletesPendingOperations()
 {
     std::vector<bool> results;
