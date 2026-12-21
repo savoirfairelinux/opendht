@@ -25,6 +25,8 @@ class NetworkEngineTester : public CppUnit::TestFixture
     CPPUNIT_TEST(testListenReopensSocketAfterNodeExpiration);
     CPPUNIT_TEST(testUnauthorizedListenFlushClearsListenState);
     CPPUNIT_TEST(testFailedListenReleasesListeners);
+    CPPUNIT_TEST(testListenOnSingleStackNode);
+    CPPUNIT_TEST(testListenStoppedByCachedValue);
     CPPUNIT_TEST(testGetRequestReuse);
     CPPUNIT_TEST(testFilteredProjectionDoesNotWaitForUnrelatedPeer);
     CPPUNIT_TEST(testFindNodeRequestReuse);
@@ -50,6 +52,8 @@ public:
     void testListenReopensSocketAfterNodeExpiration();
     void testUnauthorizedListenFlushClearsListenState();
     void testFailedListenReleasesListeners();
+    void testListenOnSingleStackNode();
+    void testListenStoppedByCachedValue();
     void testGetRequestReuse();
     void testFilteredProjectionDoesNotWaitForUnrelatedPeer();
     void testFindNodeRequestReuse();

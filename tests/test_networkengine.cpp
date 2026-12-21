@@ -123,6 +123,15 @@ private:
     SockAddr bound6_;
 };
 
+class IPv6OnlyDatagramSocket : public TestDatagramSocket
+{
+public:
+    IPv6OnlyDatagramSocket()
+        : TestDatagramSocket(true)
+    {}
+    bool hasIPv4() const override { return false; }
+};
+
 static Blob
 serializeValue(const std::string& data)
 {
@@ -708,6 +717,72 @@ NetworkEngineTester::testFailedListenReleasesListeners()
                 entry.second.get_cb({value}, false);
         CPPUNIT_ASSERT_EQUAL(0u, calls);
     }
+}
+
+static void
+deliverToSearchListeners(Dht& node, sa_family_t af, const InfoHash& key, Value::Id id)
+{
+    auto value = std::make_shared<Value>("value");
+    value->id = id;
+    for (auto& entry : node.searches(af).at(key)->listeners)
+        entry.second.get_cb({value}, false);
+}
+
+void
+NetworkEngineTester::testListenOnSingleStackNode()
+{
+    const auto key = InfoHash::get("single-stack-listen");
+    for (sa_family_t af : {AF_INET, AF_INET6}) {
+        std::unique_ptr<net::DatagramSocket> socket;
+        if (af == AF_INET)
+            socket = std::make_unique<TestDatagramSocket>();
+        else
+            socket = std::make_unique<IPv6OnlyDatagramSocket>();
+        Dht node(std::move(socket), Config {});
+        unsigned calls = 0;
+        auto token = node.listen(key, ValueCallback {[&](const std::vector<Sp<Value>>&, bool) {
+                                     ++calls;
+                                     return true;
+                                 }});
+        CPPUNIT_ASSERT(token != 0);
+        CPPUNIT_ASSERT(not node.searches(af == AF_INET ? AF_INET6 : AF_INET).count(key));
+
+        deliverToSearchListeners(node, af, key, 1);
+        CPPUNIT_ASSERT_EQUAL(1u, calls);
+        CPPUNIT_ASSERT(node.cancelListen(key, token));
+        deliverToSearchListeners(node, af, key, 2);
+        CPPUNIT_ASSERT_EQUAL(1u, calls);
+    }
+}
+
+void
+NetworkEngineTester::testListenStoppedByCachedValue()
+{
+    const auto key = InfoHash::get("listen-stopped-by-cache");
+    Dht node(std::make_unique<TestDatagramSocket>(true), Config {});
+    unsigned firstCalls = 0;
+    unsigned secondCalls = 0;
+    auto first = node.listen(key, ValueCallback {[&](const std::vector<Sp<Value>>&, bool) {
+                                 ++firstCalls;
+                                 return true;
+                             }});
+    CPPUNIT_ASSERT(first != 0);
+    // Only the IPv6 search has a cached value for the next listener.
+    deliverToSearchListeners(node, AF_INET6, key, 1);
+    CPPUNIT_ASSERT_EQUAL(1u, firstCalls);
+
+    auto second = node.listen(key, ValueCallback {[&](const std::vector<Sp<Value>>&, bool) {
+                                  ++secondCalls;
+                                  return false;
+                              }});
+    CPPUNIT_ASSERT_EQUAL(size_t {0}, second);
+    CPPUNIT_ASSERT_EQUAL(1u, secondCalls);
+    CPPUNIT_ASSERT_EQUAL(size_t {1}, node.listeners.size());
+
+    // The listener registered on the IPv4 search before the IPv6 stop must be gone.
+    deliverToSearchListeners(node, AF_INET, key, 2);
+    CPPUNIT_ASSERT_EQUAL(2u, firstCalls);
+    CPPUNIT_ASSERT_EQUAL(1u, secondCalls);
 }
 
 void
