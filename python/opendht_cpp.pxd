@@ -269,11 +269,7 @@ cdef extern from "opendht/callbacks.h" namespace "dht":
     cppclass DoneCallbackSimple:
         DoneCallbackSimple() except +
 
-    cdef ShutdownCallback bindShutdownCb(ShutdownCallbackRaw cb, void *user_data)
-    cdef GetCallback bindGetCb(GetCallbackRaw cb, void *user_data)
     cdef ValueCallback bindValueCb(ValueCallbackRaw cb, void *user_data)
-    cdef DoneCallback bindDoneCb(DoneCallbackRaw cb, void *user_data)
-    cdef DoneCallbackSimple bindDoneCbSimple(DoneCallbackSimpleRaw cb, void *user_data)
 
     cppclass Config:
         InfoHash node_id
@@ -291,6 +287,7 @@ cdef extern from *:
     """
     #include <Python.h>
     #include <opendht/dhtrunner.h>
+    #include <opendht/indexation/pht.h>
 
     static std::shared_ptr<PyObject> opendht_python_owner(PyObject* data)
     {
@@ -314,6 +311,54 @@ cdef extern from *:
                 if (!callback(value, expired, owner.get()))
                     return false;
             return true;
+        };
+    }
+
+    static dht::GetCallback opendht_bind_python_get_cb(
+        dht::GetCallbackRaw callback, PyObject* data)
+    {
+        auto owner = opendht_python_owner(data);
+        return [callback, owner = std::move(owner)](
+                   const std::vector<std::shared_ptr<dht::Value>>& values) {
+            for (const auto& value : values)
+                if (!callback(value, owner.get()))
+                    return false;
+            return true;
+        };
+    }
+
+    static dht::DoneCallback opendht_bind_python_done_cb(
+        dht::DoneCallbackRaw callback, PyObject* data)
+    {
+        auto owner = opendht_python_owner(data);
+        return [callback, owner = std::move(owner)](
+                   bool ok, const std::vector<std::shared_ptr<dht::Node>>& nodes) {
+            callback(ok, const_cast<std::vector<std::shared_ptr<dht::Node>>*>(&nodes), owner.get());
+        };
+    }
+
+    static dht::DoneCallbackSimple opendht_bind_python_done_cb_simple(
+        dht::DoneCallbackSimpleRaw callback, PyObject* data)
+    {
+        auto owner = opendht_python_owner(data);
+        return [callback, owner = std::move(owner)](bool ok) { callback(ok, owner.get()); };
+    }
+
+    static dht::ShutdownCallback opendht_bind_python_shutdown_cb(
+        dht::ShutdownCallbackRaw callback, PyObject* data)
+    {
+        auto owner = opendht_python_owner(data);
+        return [callback, owner = std::move(owner)] { callback(owner.get()); };
+    }
+
+    static dht::indexation::Pht::LookupCallback opendht_bind_python_lookup_cb(
+        dht::indexation::Pht::LookupCallbackRaw callback, PyObject* data)
+    {
+        auto owner = opendht_python_owner(data);
+        return [callback, owner = std::move(owner)](
+                   std::vector<std::shared_ptr<dht::indexation::Value>>& values,
+                   const dht::indexation::Prefix& prefix) {
+            callback(&values, const_cast<dht::indexation::Prefix*>(&prefix), owner.get());
         };
     }
 
@@ -354,12 +399,14 @@ cdef extern from *:
                         return false;
                 return true;
             },
-            [done, owner](bool ok, const std::vector<std::shared_ptr<dht::Node>>& nodes) {
-                done(ok, const_cast<std::vector<std::shared_ptr<dht::Node>>*>(&nodes), owner.get());
-            }, std::move(query));
+            opendht_bind_python_done_cb(done, data), std::move(query));
     }
     """
     ValueCallback bindPythonValueCb "opendht_bind_python_value_cb"(ValueCallbackRaw callback, object data) except +
+    GetCallback bindPythonGetCb "opendht_bind_python_get_cb"(GetCallbackRaw callback, object data) except +
+    DoneCallback bindPythonDoneCb "opendht_bind_python_done_cb"(DoneCallbackRaw callback, object data) except +
+    DoneCallbackSimple bindPythonDoneCbSimple "opendht_bind_python_done_cb_simple"(DoneCallbackSimpleRaw callback, object data) except +
+    ShutdownCallback bindPythonShutdownCb "opendht_bind_python_shutdown_cb"(ShutdownCallbackRaw callback, object data) except +
 
 ctypedef future[size_t] ListenToken
 ctypedef shared_future[size_t] SharedListenToken
@@ -441,8 +488,9 @@ cdef extern from "opendht/indexation/pht.h" namespace "dht::indexation":
         Pht(string, IndexKeySpec, shared_ptr[DhtRunner]) except +
         void lookup(IndexKey k, LookupCallback cb, DoneCallbackSimple doneCb) except +
         void insert(IndexKey k, IndexValue v, DoneCallbackSimple cb) except +
-        @staticmethod
-        LookupCallback bindLookupCb(LookupCallbackRaw cb, void *user_data)
+
+cdef extern from *:
+    Pht.LookupCallback bindPythonLookupCb "opendht_bind_python_lookup_cb"(LookupCallbackRaw callback, object data) except +
 
 cdef extern from "gnutls/gnutls.h" nogil:
     int gnutls_global_init()

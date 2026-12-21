@@ -15,7 +15,6 @@ from libcpp.string cimport string
 from libcpp.memory cimport shared_ptr, unique_ptr
 
 from cython.operator cimport dereference as deref, preincrement as inc, predecrement as dec
-from cpython cimport ref
 from datetime import timedelta
 from enum import IntEnum as _IntEnum
 from operator import index as _index
@@ -86,17 +85,6 @@ cdef inline bool query_callback(shared_ptr[cpp.FieldValueIndex] value, void* use
             row[field] = entry.second.getInt()
     return (<object>user_data)['query'](row)
 
-cdef inline void query_done_callback(bool done, cpp.vector[shared_ptr[cpp.Node]]* nodes, void* user_data) noexcept with gil:
-    callback = (<object>user_data)['done']
-    if callback is not None:
-        entries = []
-        for node in deref(nodes):
-            entry = NodeEntry()
-            entry._v.first = node.get().getId()
-            entry._v.second = node
-            entries.append(entry)
-        callback(done, entries)
-
 cdef inline void lookup_callback(cpp.vector[cpp.shared_ptr[cpp.IndexValue]]* values, cpp.Prefix* p, void *user_data) noexcept with gil:
     cbs = <object>user_data
     if 'lookup' in cbs and cbs['lookup']:
@@ -109,11 +97,8 @@ cdef inline void lookup_callback(cpp.vector[cpp.shared_ptr[cpp.IndexValue]]* val
 
 cdef inline void shutdown_callback(void* user_data) noexcept with gil:
     cbs = <object>user_data
-    try:
-        if 'shutdown' in cbs and cbs['shutdown']:
-            cbs['shutdown']()
-    finally:
-        ref.Py_DECREF(cbs)
+    if 'shutdown' in cbs and cbs['shutdown']:
+        cbs['shutdown']()
 
 cdef inline bool get_callback(shared_ptr[cpp.Value] value, void *user_data) noexcept with gil:
     cbs = <object>user_data
@@ -133,25 +118,31 @@ cdef inline bool value_callback(shared_ptr[cpp.Value] value, bool expired, void 
 
 cdef inline void done_callback(bool done, cpp.vector[shared_ptr[cpp.Node]]* nodes, void *user_data) noexcept with gil:
     cbs = <object>user_data
-    try:
+    if 'done' in cbs and cbs['done']:
         node_ids = []
         for n in deref(nodes):
             h = NodeEntry()
             h._v.first = n.get().getId()
             h._v.second = n
             node_ids.append(h)
-        if 'done' in cbs and cbs['done']:
-            cbs['done'](done, node_ids)
-    finally:
-        ref.Py_DECREF(cbs)
+        cbs['done'](done, node_ids)
 
 cdef inline void done_callback_simple(bool done, void *user_data) noexcept with gil:
     cbs = <object>user_data
-    try:
-        if 'done' in cbs and cbs['done']:
-            cbs['done'](done)
-    finally:
-        ref.Py_DECREF(cbs)
+    if 'done' in cbs and cbs['done']:
+        cbs['done'](done)
+
+def _wait_for_completion(start):
+    """Run start(done_cb) and block until done_cb is called; return its first argument."""
+    completed = threading.Event()
+    result = False
+    def done(ok, *args):
+        nonlocal result
+        result = ok
+        completed.set()
+    start(done)
+    completed.wait()
+    return result
 
 cdef class _WithID(object):
     def __repr__(self):
@@ -944,25 +935,9 @@ cdef class DhtRunner(_WithID):
         self._status_callback.callback = callback
     def ping(self, SockAddr addr, done_cb=None):
         if done_cb:
-            cb_obj = {'done':done_cb}
-            ref.Py_INCREF(cb_obj)
-            self.thisptr.get().bootstrap(addr._addr, cpp.bindDoneCbSimple(done_callback_simple, <void*>cb_obj))
+            self.thisptr.get().bootstrap(addr._addr, cpp.bindPythonDoneCbSimple(done_callback_simple, {'done':done_cb}))
         else:
-            lock = threading.Condition()
-            pending = 0
-            ok = False
-            def tmp_done(ok_ret):
-                nonlocal pending, ok, lock
-                with lock:
-                    ok = ok_ret
-                    pending -= 1
-                    lock.notify()
-            with lock:
-                pending += 1
-                self.ping(addr, done_cb=tmp_done)
-                while pending > 0:
-                    lock.wait()
-            return ok
+            return _wait_for_completion(lambda done: self.ping(addr, done_cb=done))
     def bootstrap(self, str host, str port=None):
         host_bytes = host.encode()
         port_bytes = port.encode() if port else b'4222'
@@ -995,9 +970,7 @@ cdef class DhtRunner(_WithID):
             self.thisptr.get().join()
         self._indexes.clear()
     def shutdown(self, shutdown_cb=None):
-        cb_obj = {'shutdown':shutdown_cb}
-        ref.Py_INCREF(cb_obj)
-        self.thisptr.get().shutdown(cpp.bindShutdownCb(shutdown_callback, <void*>cb_obj))
+        self.thisptr.get().shutdown(cpp.bindPythonShutdownCb(shutdown_callback, {'shutdown':shutdown_cb}))
     def registerType(self, ValueType type not None):
         if not type._value:
             raise ValueError("ValueType is not initialized")
@@ -1055,32 +1028,19 @@ cdef class DhtRunner(_WithID):
                    operation is completed.
         """
         if get_cb:
-            cb_obj = {'get':get_cb, 'done':done_cb, 'filter':filter}
-            ref.Py_INCREF(cb_obj)
             if where is None:
                 where = Where()
-            self.thisptr.get().get(key._infohash, cpp.bindGetCb(get_callback, <void*>cb_obj),
-                    cpp.bindDoneCb(done_callback, <void*>cb_obj),
+            cb_obj = {'get':get_cb, 'done':done_cb, 'filter':filter}
+            self.thisptr.get().get(key._infohash, cpp.bindPythonGetCb(get_callback, cb_obj),
+                    cpp.bindPythonDoneCb(done_callback, cb_obj),
                     cpp.nullptr, #filter implemented in the get_callback
                     where._where)
         else:
-            lock = threading.Condition()
-            pending = 0
             res = []
             def tmp_get(v):
-                nonlocal res
                 res.append(v)
                 return True
-            def tmp_done(ok, nodes):
-                nonlocal pending, lock
-                with lock:
-                    pending -= 1
-                    lock.notify()
-            with lock:
-                pending += 1
-                self.get(key, get_cb=tmp_get, done_cb=tmp_done, filter=filter, where=where)
-                while pending > 0:
-                    lock.wait()
+            _wait_for_completion(lambda done: self.get(key, get_cb=tmp_get, done_cb=done, filter=filter, where=where))
             return res
 
     def query(self, InfoHash key not None, query_cb=None, done_cb=None, Query query=None):
@@ -1088,19 +1048,17 @@ cdef class DhtRunner(_WithID):
         if query is None:
             query = Query("SELECT id,value_type,owner_pk,user_type")
         if query_cb is None:
-            completed = threading.Event()
             rows = []
             def on_row(row):
                 rows.append(row)
                 return True
-            self.query(key, on_row, lambda ok, nodes: completed.set(), query)
-            completed.wait()
+            _wait_for_completion(lambda done: self.query(key, on_row, done, query))
             return rows
         if not callable(query_cb) or (done_cb is not None and not callable(done_cb)):
             raise TypeError("query callbacks must be callable")
         callbacks = {'query': query_cb, 'done': done_cb}
         cpp.queryPython(deref(self.thisptr.get()), key._infohash, query_callback,
-                        query_done_callback, callbacks, query._query)
+                        done_callback, callbacks, query._query)
 
     def put(self, InfoHash key, Value val, done_cb=None, permanent=False):
         """Publish a new value on the DHT at key.
@@ -1110,47 +1068,15 @@ cdef class DhtRunner(_WithID):
         done_cb -- optional callback called when the operation is completed.
         """
         if done_cb:
-            cb_obj = {'done':done_cb}
-            ref.Py_INCREF(cb_obj)
-            self.thisptr.get().put(key._infohash, val._value, cpp.bindDoneCb(done_callback, <void*>cb_obj), cpp.time_point.max(), permanent)
+            self.thisptr.get().put(key._infohash, val._value, cpp.bindPythonDoneCb(done_callback, {'done':done_cb}), cpp.time_point.max(), permanent)
         else:
-            lock = threading.Condition()
-            pending = 0
-            ok = False
-            def tmp_done(ok_ret, nodes):
-                nonlocal pending, ok, lock
-                with lock:
-                    ok = ok_ret
-                    pending -= 1
-                    lock.notify()
-            with lock:
-                pending += 1
-                self.put(key, val, done_cb=tmp_done, permanent=permanent)
-                while pending > 0:
-                    lock.wait()
-            return ok
+            return _wait_for_completion(lambda done: self.put(key, val, done_cb=done, permanent=permanent))
 
     def putSigned(self, InfoHash key, Value val, done_cb=None, permanent=False):
         if done_cb:
-            cb_obj = {'done':done_cb}
-            ref.Py_INCREF(cb_obj)
-            self.thisptr.get().putSigned(key._infohash, val._value, cpp.bindDoneCb(done_callback, <void*>cb_obj), permanent)
+            self.thisptr.get().putSigned(key._infohash, val._value, cpp.bindPythonDoneCb(done_callback, {'done':done_cb}), permanent)
         else:
-            lock = threading.Condition()
-            pending = 0
-            ok = False
-            def tmp_done(ok_ret, nodes):
-                nonlocal pending, ok, lock
-                with lock:
-                    ok = ok_ret
-                    pending -= 1
-                    lock.notify()
-            with lock:
-                pending += 1
-                self.putSigned(key, val, done_cb=tmp_done, permanent=permanent)
-                while pending > 0:
-                    lock.wait()
-            return ok
+            return _wait_for_completion(lambda done: self.putSigned(key, val, done_cb=done, permanent=permanent))
 
     def putEncrypted(self, InfoHash key, Value val, to, done_cb=None, bool permanent=False):
         if to is None:
@@ -1159,39 +1085,20 @@ cdef class DhtRunner(_WithID):
             raise ValueError("PublicKey is not initialized")
         if done_cb:
             cb_obj = {'done':done_cb}
-            ref.Py_INCREF(cb_obj)
-            try:
-                if isinstance(to, PublicKey):
-                    self.thisptr.get().putEncrypted(
-                        key._infohash, (<PublicKey>to)._key, val._value,
-                        cpp.bindDoneCb(done_callback, <void*>cb_obj), permanent
-                    )
-                elif isinstance(to, PkId):
-                    self.thisptr.get().putEncrypted(
-                        key._infohash, (<PkId>to)._pkid, val._value,
-                        cpp.bindDoneCb(done_callback, <void*>cb_obj), permanent
-                    )
-                else:
-                    raise TypeError("'to' must be PublicKey or PkId")
-            except:
-                ref.Py_DECREF(cb_obj)
-                raise
+            if isinstance(to, PublicKey):
+                self.thisptr.get().putEncrypted(
+                    key._infohash, (<PublicKey>to)._key, val._value,
+                    cpp.bindPythonDoneCb(done_callback, cb_obj), permanent
+                )
+            elif isinstance(to, PkId):
+                self.thisptr.get().putEncrypted(
+                    key._infohash, (<PkId>to)._pkid, val._value,
+                    cpp.bindPythonDoneCb(done_callback, cb_obj), permanent
+                )
+            else:
+                raise TypeError("'to' must be PublicKey or PkId")
         else:
-            lock = threading.Condition()
-            pending = 0
-            ok = False
-            def tmp_done(ok_ret, nodes):
-                nonlocal pending, ok, lock
-                with lock:
-                    ok = ok_ret
-                    pending -= 1
-                    lock.notify()
-            with lock:
-                pending += 1
-                self.putEncrypted(key, val, to=to, done_cb=tmp_done, permanent=permanent)
-                while pending > 0:
-                    lock.wait()
-            return ok
+            return _wait_for_completion(lambda done: self.putEncrypted(key, val, to=to, done_cb=done, permanent=permanent))
 
     def cancelPut(self, InfoHash key, Value val):
         self.thisptr.get().cancelPut(key._infohash, val._value)
@@ -1258,16 +1165,11 @@ cdef class Pht(object):
             cppk[bytes(kk, 'utf-8')] = bytes(v)
         self._runner._indexes[self.thisptr.get()] = self.thisptr
         cb_obj = {'lookup':lookup_cb, 'done':done_cb} # TODO: donecallback is to be removed
-        ref.Py_INCREF(cb_obj)
-        try:
-            self.thisptr.get().lookup(
-                    cppk,
-                    cpp.Pht.bindLookupCb(lookup_callback, <void*>cb_obj),
-                    cpp.bindDoneCbSimple(done_callback_simple, <void*>cb_obj)
-            )
-        except:
-            ref.Py_DECREF(cb_obj)
-            raise
+        self.thisptr.get().lookup(
+                cppk,
+                cpp.bindPythonLookupCb(lookup_callback, cb_obj),
+                cpp.bindPythonDoneCbSimple(done_callback_simple, cb_obj)
+        )
     def insert(self, key, IndexValue value, done_cb=None):
         """Add an index entry to the Index.
 
@@ -1282,14 +1184,8 @@ cdef class Pht(object):
         val.first = (<InfoHash>value.getKey())._infohash
         val.second = value.getValueId()
         self._runner._indexes[self.thisptr.get()] = self.thisptr
-        cb_obj = {'done':done_cb}
-        ref.Py_INCREF(cb_obj)
-        try:
-            self.thisptr.get().insert(
-                    cppk,
-                    val,
-                    cpp.bindDoneCbSimple(done_callback_simple, <void*>cb_obj)
-            )
-        except:
-            ref.Py_DECREF(cb_obj)
-            raise
+        self.thisptr.get().insert(
+                cppk,
+                val,
+                cpp.bindPythonDoneCbSimple(done_callback_simple, {'done':done_cb})
+        )
