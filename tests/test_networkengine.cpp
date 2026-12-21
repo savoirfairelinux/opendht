@@ -920,6 +920,52 @@ NetworkEngineTester::testShutdownCompletesPendingOperations()
 }
 
 void
+NetworkEngineTester::testShutdownWaitsForFinalAnnounces()
+{
+    auto socket = std::make_unique<TestDatagramSocket>();
+    auto peerSocket = std::make_unique<TestDatagramSocket>();
+    auto& wire = *socket;
+    auto& peerWire = *peerSocket;
+    peerWire.bound_.setPort(4223);
+    Config config;
+    config.maintain_storage = true;
+    Dht node(std::move(socket), config);
+    Dht peer(std::move(peerSocket), Config {});
+    node.insertNode(peer.getNodeId(), peerWire.bound_);
+
+    auto deliver = [](TestDatagramSocket& from, Dht& to) {
+        for (const auto& packet : std::exchange(from.sends, {}))
+            to.periodic(packet.data.data(), packet.data.size(), from.bound_, clock::now());
+    };
+    auto exchangePackets = [&] {
+        node.periodic(nullptr, 0, {}, clock::now());
+        deliver(wire, peer);
+        deliver(peerWire, node);
+    };
+
+    auto announced = InfoHash::get("already announced");
+    auto pending = InfoHash::get("pending announce");
+    if (pending < announced)
+        std::swap(announced, pending);
+    bool putDone = false;
+    unsigned shutdownCalls = 0;
+    node.put(announced, Value {"first"}, [&](bool ok) { putDone = ok; }, time_point::max(), true);
+    for (unsigned i = 0; i < 20 && not putDone; ++i)
+        exchangePackets();
+    CPPUNIT_ASSERT(putDone);
+
+    node.put(pending, Value {"second"});
+    node.shutdown([&] { ++shutdownCalls; });
+    // The already-announced value completes synchronously; the new value still needs a reply.
+    CPPUNIT_ASSERT_EQUAL(0u, shutdownCalls);
+    for (unsigned i = 0; i < 20 && not shutdownCalls; ++i)
+        exchangePackets();
+    CPPUNIT_ASSERT_EQUAL(1u, shutdownCalls);
+    node.stop();
+    CPPUNIT_ASSERT_EQUAL(1u, shutdownCalls);
+}
+
+void
 NetworkEngineTester::testGetRequestReuse()
 {
     struct ReuseCase

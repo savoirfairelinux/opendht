@@ -49,6 +49,8 @@ class DhtRunnerTester : public CppUnit::TestFixture
     CPPUNIT_TEST(testShutdownAfterCancelledPut);
     CPPUNIT_TEST(testPutReleasesDoneCallbackBeforeShutdown);
     CPPUNIT_TEST(testJoinCompletesQueuedOperations);
+    CPPUNIT_TEST(testListenFailureDoesNotInterruptDispatch);
+    CPPUNIT_TEST(testJoinResolvesQueuedListen);
     CPPUNIT_TEST(testJoinCompletesStartedOperations);
     CPPUNIT_TEST(testShutdownStopCompletesPendingPing);
     CPPUNIT_TEST(testShutdownStopCompletesSignedPutDuringLookup);
@@ -112,6 +114,8 @@ public:
     void testShutdownAfterCancelledPut();
     void testPutReleasesDoneCallbackBeforeShutdown();
     void testJoinCompletesQueuedOperations();
+    void testListenFailureDoesNotInterruptDispatch();
+    void testJoinResolvesQueuedListen();
     void testJoinCompletesStartedOperations();
     void testShutdownStopCompletesPendingPing();
     void testShutdownStopCompletesSignedPutDuringLookup();

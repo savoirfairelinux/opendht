@@ -750,6 +750,49 @@ DhtRunnerTester::testJoinCompletesQueuedOperations()
 }
 
 void
+DhtRunnerTester::testListenFailureDoesNotInterruptDispatch()
+{
+    dht::DhtRunner::Config config;
+    config.threaded = false;
+    config.dht_config.node_config.max_searches = 1;
+    std::vector<bool> results;
+    dht::DhtRunner node;
+    node.run(0, config);
+    dht::GetCallback receive = [](const auto&) {
+        return true;
+    };
+    auto first = node.listen(dht::InfoHash::get("first listener"), receive);
+    auto second = node.listen(dht::InfoHash::get("second listener"), receive);
+    node.put(dht::InfoHash::get("queued after listen"), dht::Value {"pending"}, [&](bool ok) { results.push_back(ok); });
+
+    // The second listener exceeds the search limit.
+    CPPUNIT_ASSERT_NO_THROW(node.loop());
+    CPPUNIT_ASSERT(first.wait_for(0s) == std::future_status::ready);
+    CPPUNIT_ASSERT(first.get() != 0);
+    CPPUNIT_ASSERT(second.wait_for(0s) == std::future_status::ready);
+    CPPUNIT_ASSERT_EQUAL(size_t {0}, second.get());
+    node.join();
+    CPPUNIT_ASSERT(results == std::vector<bool>({false}));
+}
+
+void
+DhtRunnerTester::testJoinResolvesQueuedListen()
+{
+    dht::DhtRunner::Config config;
+    config.threaded = false;
+    dht::DhtRunner node;
+    node.run(0, config);
+    dht::GetCallback receive = [](const auto&) {
+        return true;
+    };
+    auto token = node.listen(dht::InfoHash::get("queued listener"), receive);
+
+    node.join();
+    CPPUNIT_ASSERT(token.wait_for(0s) == std::future_status::ready);
+    CPPUNIT_ASSERT_EQUAL(size_t {0}, token.get());
+}
+
+void
 DhtRunnerTester::testJoinCompletesStartedOperations()
 {
     dht::DhtRunner::Config config;
