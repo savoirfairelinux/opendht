@@ -498,7 +498,8 @@ void
 DhtRunner::dumpTables() const
 {
     std::lock_guard lck(dht_mtx);
-    dht_->dumpTables();
+    if (dht_)
+        dht_->dumpTables();
 }
 
 InfoHash
@@ -633,8 +634,7 @@ DhtRunner::getNodesStats(sa_family_t af,
                          unsigned* cached_return,
                          unsigned* incoming_return) const
 {
-    std::lock_guard lck(dht_mtx);
-    const auto stats = dht_->getNodesStats(af);
+    const auto stats = getNodesStats(af);
     if (good_return)
         *good_return = stats.good_nodes;
     if (dubious_return)
@@ -650,7 +650,7 @@ NodeStats
 DhtRunner::getNodesStats(sa_family_t af) const
 {
     std::lock_guard lck(dht_mtx);
-    return dht_->getNodesStats(af);
+    return dht_ ? dht_->getNodesStats(af) : NodeStats {};
 }
 
 NodeInfo
@@ -690,38 +690,38 @@ std::vector<unsigned>
 DhtRunner::getNodeMessageStats(bool in) const
 {
     std::lock_guard lck(dht_mtx);
-    return dht_->getNodeMessageStats(in);
+    return dht_ ? dht_->getNodeMessageStats(in) : std::vector<unsigned> {};
 }
 
 std::string
 DhtRunner::getStorageLog() const
 {
     std::lock_guard lck(dht_mtx);
-    return dht_->getStorageLog();
+    return dht_ ? dht_->getStorageLog() : std::string {};
 }
 std::string
 DhtRunner::getStorageLog(const InfoHash& f) const
 {
     std::lock_guard lck(dht_mtx);
-    return dht_->getStorageLog(f);
+    return dht_ ? dht_->getStorageLog(f) : std::string {};
 }
 std::string
 DhtRunner::getRoutingTablesLog(sa_family_t af) const
 {
     std::lock_guard lck(dht_mtx);
-    return dht_->getRoutingTablesLog(af);
+    return dht_ ? dht_->getRoutingTablesLog(af) : std::string {};
 }
 std::string
 DhtRunner::getSearchesLog(sa_family_t af) const
 {
     std::lock_guard lck(dht_mtx);
-    return dht_->getSearchesLog(af);
+    return dht_ ? dht_->getSearchesLog(af) : std::string {};
 }
 std::string
 DhtRunner::getSearchLog(const InfoHash& f, sa_family_t af) const
 {
     std::lock_guard lck(dht_mtx);
-    return dht_->getSearchLog(f, af);
+    return dht_ ? dht_->getSearchLog(f, af) : std::string {};
 }
 std::vector<SockAddr>
 DhtRunner::getPublicAddress(sa_family_t af) const
