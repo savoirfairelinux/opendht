@@ -714,18 +714,20 @@ NetworkEngine::process(std::unique_ptr<ParsedMessage>&& msg, const SockAddr& fro
         case MessageType::Reply:
             if (req) { /* request reply */
                 auto& r = *req;
+                try {
+                    deserializeNodes(*msg, from);
+                } catch (const DhtProtocolException& e) {
+                    if (logger_)
+                        logger_->warn("Unable to deserialize nodes {}", e.what());
+                    r.setExpired();
+                    break;
+                }
                 if (r.getType() == MessageType::AnnounceValue or r.getType() == MessageType::Listen
                     or r.getType() == MessageType::Refresh) {
                     r.node->authSuccess();
                 }
                 r.reply_time = scheduler.time();
-                try {
-                    deserializeNodes(*msg, from);
-                    r.setDone(std::move(*msg));
-                } catch (const DhtProtocolException& e) {
-                    if (logger_)
-                        logger_->warn("Unable to deserialize nodes {}", e.what());
-                }
+                r.setDone(std::move(*msg));
                 break;
             } else { /* request socket data */
                 try {
