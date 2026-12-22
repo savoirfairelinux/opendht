@@ -38,6 +38,7 @@ class DhtProxyTester : public CppUnit::TestFixture
     CPPUNIT_TEST(testPushRefreshAfterEditKeepsLatest);
     CPPUNIT_TEST(testPushPlatformFollowsResubscribe);
     CPPUNIT_TEST(testPushPlatformSetAfterStart);
+    CPPUNIT_TEST(testPushAudit);
     CPPUNIT_TEST_SUITE_END();
 
 public:
@@ -110,6 +111,7 @@ public:
      * by its next subscriptions.
      */
     void testPushPlatformSetAfterStart();
+    void testPushAudit();
 
 private:
     dht::DhtRunner::Config clientConfig {};

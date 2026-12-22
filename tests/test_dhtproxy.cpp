@@ -22,8 +22,16 @@ using namespace std::chrono_literals;
 namespace test {
 CPPUNIT_TEST_SUITE_REGISTRATION(DhtProxyTester);
 
-#ifdef OPENDHT_PUSH_NOTIFICATIONS
 namespace {
+uint16_t
+availableProxyPort()
+{
+    asio::io_context io;
+    asio::ip::tcp::acceptor probe(io, {asio::ip::tcp::v6(), 0});
+    return probe.local_endpoint().port();
+}
+
+#ifdef OPENDHT_PUSH_NOTIFICATIONS
 // The result is produced on the DHT thread, which may be blocked in a listen
 // callback waiting for the same mutex: never hold it while waiting.
 dht::PushNotificationResult
@@ -61,9 +69,11 @@ class PushGateway
 public:
     using OnNotification = std::function<void(const Json::Value& notification)>;
 
-    PushGateway(uint16_t port, OnNotification onNotification)
-        : acceptor_(io_, asio::ip::tcp::endpoint(asio::ip::address_v4::loopback(), port))
+    explicit PushGateway(OnNotification onNotification, const std::string& status = "200 OK")
+        : acceptor_(io_, asio::ip::tcp::endpoint(asio::ip::address_v4::loopback(), 0))
+        , port_(acceptor_.local_endpoint().port())
         , onNotification_(std::move(onNotification))
+        , response_("HTTP/1.1 " + status + "\r\nContent-Length: 2\r\n\r\nOK")
         , thread_([this] { run(); })
     {}
 
@@ -73,6 +83,8 @@ public:
         if (thread_.joinable())
             thread_.join();
     }
+
+    std::string address() const { return "127.0.0.1:" + std::to_string(port_); }
 
 private:
     void run()
@@ -144,8 +156,7 @@ private:
                     && !payload["notifications"].empty())
                     onNotification_(payload["notifications"][0]);
 
-                static const std::string okResp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK";
-                asio::write(socket, asio::buffer(okResp), ec);
+                asio::write(socket, asio::buffer(response_), ec);
             }
         } catch (...) {
         }
@@ -153,7 +164,9 @@ private:
 
     asio::io_context io_;
     asio::ip::tcp::acceptor acceptor_;
+    const uint16_t port_;
     OnNotification onNotification_;
+    const std::string response_;
     std::atomic_bool stop_ {false};
     std::thread thread_;
 };
@@ -180,8 +193,8 @@ postJson(dht::DhtProxyServer& server, const std::string& url, const Json::Value&
     CPPUNIT_ASSERT_EQUAL(expectedStatus, status);
     return json;
 }
-} // namespace
 #endif
+} // namespace
 
 void
 DhtProxyTester::setUp()
@@ -202,7 +215,7 @@ DhtProxyTester::setUp()
 
     // auto serverCAIdentity = dht::crypto::generateEcIdentity("DHT Node CA");
 
-    uint16_t port = 1024 + (std::rand() % (65535 - 1024));
+    uint16_t port = availableProxyPort();
 
     dht::ProxyServerConfig serverConfig;
     // serverConfig.identity = dht::crypto::generateIdentity("DHT Node", serverCAIdentity);
@@ -332,7 +345,9 @@ DhtProxyTester::testListenValueEdit()
                                           const std::shared_ptr<dht::Value>&,
                                           std::shared_ptr<dht::Value>&,
                                           const dht::InfoHash&,
-                                          const dht::SockAddr&) { return true; }};
+                                          const dht::SockAddr&) {
+                                           return true;
+                                       }};
     nodePeer.registerType(editableType);
     nodeProxy->registerType(editableType);
 
@@ -451,7 +466,9 @@ DhtProxyTester::testPushListenValueEdit()
                                           const std::shared_ptr<dht::Value>&,
                                           std::shared_ptr<dht::Value>&,
                                           const dht::InfoHash&,
-                                          const dht::SockAddr&) { return true; }};
+                                          const dht::SockAddr&) {
+                                           return true;
+                                       }};
     nodePeer.registerType(pushEditType);
     nodeProxy->registerType(pushEditType);
 
@@ -650,15 +667,14 @@ DhtProxyTester::testPushPing()
     std::mutex mutex;
     std::condition_variable cv;
     std::vector<Json::Value> notifications;
-    uint16_t pushPort = 1024 + (std::rand() % (65535 - 1024));
-    PushGateway gateway(pushPort, [&](const Json::Value& notification) {
+    PushGateway gateway([&](const Json::Value& notification) {
         std::lock_guard lock(mutex);
         notifications.push_back(notification);
         cv.notify_all();
     });
     dht::ProxyServerConfig config;
-    config.port = 1024 + (std::rand() % (65535 - 1024));
-    config.pushServer = "127.0.0.1:" + std::to_string(pushPort);
+    config.port = availableProxyPort();
+    config.pushServer = gateway.address();
     serverProxy = std::make_unique<dht::DhtProxyServer>(nodeProxy, config);
     const auto url = "http://127.0.0.1:" + std::to_string(config.port) + "/node/pingPush";
     postJson(*serverProxy, url, ping, 202);
@@ -705,7 +721,9 @@ DhtProxyTester::testPushNotification()
                                               const std::shared_ptr<dht::Value>&,
                                               std::shared_ptr<dht::Value>&,
                                               const dht::InfoHash&,
-                                              const dht::SockAddr&) { return true; }};
+                                              const dht::SockAddr&) {
+                                               return true;
+                                           }};
     nodePeer.registerType(pushEditableType);
     nodeProxy->registerType(pushEditableType);
 
@@ -833,13 +851,12 @@ DhtProxyTester::testProxyServerClientFullChain()
                                                const std::shared_ptr<dht::Value>&,
                                                std::shared_ptr<dht::Value>&,
                                                const dht::InfoHash&,
-                                               const dht::SockAddr&) { return true; }};
-
-    uint16_t pushPort = 1024 + (std::rand() % (65535 - 1024));
-    uint16_t proxyPort = 1024 + (std::rand() % (65535 - 1024));
+                                               const dht::SockAddr&) {
+                                                return true;
+                                            }};
 
     std::atomic_size_t relayedPushCount {0};
-    PushGateway pushGateway(pushPort, [&](const Json::Value& notification) {
+    PushGateway pushGateway([&](const Json::Value& notification) {
         if (!notification.isMember("data"))
             return;
         nodeClient.pushNotificationReceived(toPushData(notification["data"]));
@@ -848,11 +865,11 @@ DhtProxyTester::testProxyServerClientFullChain()
 
     serverProxy.reset();
     dht::ProxyServerConfig serverConfig;
-    serverConfig.port = proxyPort;
-    serverConfig.pushServer = "127.0.0.1:" + std::to_string(pushPort);
+    serverConfig.port = availableProxyPort();
+    serverConfig.pushServer = pushGateway.address();
     serverProxy = std::make_unique<dht::DhtProxyServer>(nodeProxy, serverConfig);
 
-    clientConfig.proxy_server = "http://127.0.0.1:" + std::to_string(proxyPort);
+    clientConfig.proxy_server = "http://127.0.0.1:" + std::to_string(serverConfig.port);
     clientConfig.push_token = "relay-token";
     clientConfig.push_platform = "android";
 
@@ -1312,7 +1329,9 @@ DhtProxyTester::testPushMultiValueEditExpire()
                                        const std::shared_ptr<dht::Value>&,
                                        std::shared_ptr<dht::Value>&,
                                        const dht::InfoHash&,
-                                       const dht::SockAddr&) { return true; }};
+                                       const dht::SockAddr&) {
+                                        return true;
+                                    }};
     nodePeer.registerType(multiType);
     nodeProxy->registerType(multiType);
 
@@ -1481,7 +1500,9 @@ DhtProxyTester::testPushRefreshNoSpuriousExpire()
                                          const std::shared_ptr<dht::Value>&,
                                          std::shared_ptr<dht::Value>&,
                                          const dht::InfoHash&,
-                                         const dht::SockAddr&) { return true; }};
+                                         const dht::SockAddr&) {
+                                          return true;
+                                      }};
     nodePeer.registerType(refreshType);
     nodeProxy->registerType(refreshType);
 
@@ -1621,7 +1642,9 @@ DhtProxyTester::testProxyListenEditChain()
                                        const std::shared_ptr<dht::Value>&,
                                        std::shared_ptr<dht::Value>&,
                                        const dht::InfoHash&,
-                                       const dht::SockAddr&) { return true; }};
+                                       const dht::SockAddr&) {
+                                        return true;
+                                    }};
     nodePeer.registerType(chainType);
     nodeProxy->registerType(chainType);
 
@@ -1753,7 +1776,9 @@ DhtProxyTester::testPushRapidEditsNoPhantom()
                                        const std::shared_ptr<dht::Value>&,
                                        std::shared_ptr<dht::Value>&,
                                        const dht::InfoHash&,
-                                       const dht::SockAddr&) { return true; }};
+                                       const dht::SockAddr&) {
+                                        return true;
+                                    }};
     nodePeer.registerType(rapidType);
     nodeProxy->registerType(rapidType);
 
@@ -1867,7 +1892,9 @@ DhtProxyTester::testPushRefreshAfterEditKeepsLatest()
                                              const std::shared_ptr<dht::Value>&,
                                              std::shared_ptr<dht::Value>&,
                                              const dht::InfoHash&,
-                                             const dht::SockAddr&) { return true; }};
+                                             const dht::SockAddr&) {
+                                              return true;
+                                          }};
     nodePeer.registerType(refreshEditType);
     nodeProxy->registerType(refreshEditType);
 
@@ -2024,13 +2051,10 @@ DhtProxyTester::testPushPlatformFollowsResubscribe()
     fmt::print(stderr, "Push notifications are not supported in this build, skipping test\n");
     return;
 #else
-    uint16_t pushPort = 1024 + (std::rand() % (65535 - 1024));
-    uint16_t proxyPort = 1024 + (std::rand() % (65535 - 1024));
-
     std::mutex cv_m;
     std::condition_variable cv;
     std::map<std::string, int> pushedPlatform; // value id -> gorush platform of its push
-    PushGateway pushGateway(pushPort, [&](const Json::Value& notification) {
+    PushGateway pushGateway([&](const Json::Value& notification) {
         std::lock_guard lk(cv_m);
         std::istringstream ids(notification["data"]["ids"].asString());
         for (std::string id; std::getline(ids, id, ',');)
@@ -2040,8 +2064,8 @@ DhtProxyTester::testPushPlatformFollowsResubscribe()
 
     serverProxy.reset();
     dht::ProxyServerConfig serverConfig;
-    serverConfig.port = proxyPort;
-    serverConfig.pushServer = "127.0.0.1:" + std::to_string(pushPort);
+    serverConfig.port = availableProxyPort();
+    serverConfig.pushServer = pushGateway.address();
     serverProxy = std::make_unique<dht::DhtProxyServer>(nodeProxy, serverConfig);
 
     auto key = dht::InfoHash::get("push-platform-resubscribe");
@@ -2067,7 +2091,7 @@ DhtProxyTester::testPushPlatformFollowsResubscribe()
     constexpr dht::Value::Id SECOND_ID = 2222222;
     putValue(FIRST_ID);
 
-    clientConfig.proxy_server = "http://127.0.0.1:" + std::to_string(proxyPort);
+    clientConfig.proxy_server = "http://127.0.0.1:" + std::to_string(serverConfig.port);
     clientConfig.push_token = "platform-token";
     clientConfig.push_node_id = "platform-device";
 
@@ -2109,22 +2133,19 @@ DhtProxyTester::testPushPlatformSetAfterStart()
     fmt::print(stderr, "Push notifications are not supported in this build, skipping test\n");
     return;
 #else
-    uint16_t pushPort = 1024 + (std::rand() % (65535 - 1024));
-    uint16_t proxyPort = 1024 + (std::rand() % (65535 - 1024));
-
     std::mutex cv_m;
     std::condition_variable cv;
-    std::vector<int> platforms;
-    PushGateway pushGateway(pushPort, [&](const Json::Value& notification) {
+    std::vector<Json::Value> notifications;
+    PushGateway pushGateway([&](const Json::Value& notification) {
         std::lock_guard lk(cv_m);
-        platforms.emplace_back(notification["platform"].asInt());
+        notifications.emplace_back(notification);
         cv.notify_all();
     });
 
     serverProxy.reset();
     dht::ProxyServerConfig serverConfig;
-    serverConfig.port = proxyPort;
-    serverConfig.pushServer = "127.0.0.1:" + std::to_string(pushPort);
+    serverConfig.port = availableProxyPort();
+    serverConfig.pushServer = pushGateway.address();
     serverProxy = std::make_unique<dht::DhtProxyServer>(nodeProxy, serverConfig);
 
     auto key = dht::InfoHash::get("push-platform-set-after-start");
@@ -2140,7 +2161,7 @@ DhtProxyTester::testPushPlatformSetAfterStart()
     }
 
     // The node starts before the push platform of the device is known.
-    clientConfig.proxy_server = "http://127.0.0.1:" + std::to_string(proxyPort);
+    clientConfig.proxy_server = "http://127.0.0.1:" + std::to_string(serverConfig.port);
     clientConfig.push_token = "late-platform-token";
     clientConfig.push_node_id = "late-platform-device";
     clientConfig.push_platform = "";
@@ -2149,8 +2170,109 @@ DhtProxyTester::testPushPlatformSetAfterStart()
 
     nodeClient.listen(key, [](const std::vector<std::shared_ptr<dht::Value>>&, bool) { return true; });
     std::unique_lock lk(cv_m);
-    CPPUNIT_ASSERT(cv.wait_for(lk, 10s, [&] { return not platforms.empty(); }));
-    CPPUNIT_ASSERT_EQUAL(GORUSH_PLATFORM_ANDROID, platforms.front());
+    CPPUNIT_ASSERT(cv.wait_for(lk, 10s, [&] { return not notifications.empty(); }));
+    CPPUNIT_ASSERT_EQUAL(GORUSH_PLATFORM_ANDROID, notifications.front()["platform"].asInt());
+    CPPUNIT_ASSERT(not notifications.front().isMember("notif_id"));
+#endif
+}
+
+void
+DhtProxyTester::testPushAudit()
+{
+#ifdef OPENDHT_PUSH_NOTIFICATIONS
+    struct Capture
+    {
+        std::mutex mutex;
+        std::condition_variable cv;
+        std::map<std::string, Json::Value> pushes;
+        std::vector<std::string> audit;
+    };
+    auto capture = std::make_shared<Capture>();
+    auto logger = std::make_shared<dht::Logger>([capture](auto, auto, auto, std::string&& message) {
+        if (message.rfind("push_audit ", 0) != 0)
+            return;
+        std::lock_guard lk(capture->mutex);
+        capture->audit.emplace_back(std::move(message));
+        capture->cv.notify_all();
+    });
+    PushGateway gateway(
+        [capture](const Json::Value& notification) {
+            std::lock_guard lk(capture->mutex);
+            const auto& data = notification["data"];
+            capture->pushes[data.isMember("ping_id") ? data["ping_id"].asString() : data["key"].asString()]
+                = notification;
+            capture->cv.notify_all();
+        },
+        "503 Service Unavailable");
+    serverProxy.reset();
+    dht::ProxyServerConfig config;
+    config.port = availableProxyPort();
+    config.pushServer = gateway.address();
+    config.pushAuditClient = dht::h256("193c8e9802245f35c14191ab88df51d83f674ccfef90c42fd1d0869e4444122a");
+    serverProxy = std::make_unique<dht::DhtProxyServer>(nodeProxy, config, logger);
+    clientConfig.proxy_server = "http://127.0.0.1:" + std::to_string(config.port);
+    clientConfig.push_token = "private-token";
+    auto push = [&](const char* recipient, const char* platform, const char* type, unsigned priority) {
+        clientConfig.push_node_id = recipient;
+        clientConfig.push_platform = platform;
+        dht::DhtRunner client;
+        client.run(0, clientConfig);
+        auto key = dht::InfoHash::getRandom();
+        dht::Value value {"private-data"};
+        value.pushType = type;
+        value.priority = priority;
+        nodePeer.put(key, std::move(value));
+        client.listen(key, [](const auto&, bool) { return true; });
+        std::unique_lock lk(capture->mutex);
+        CPPUNIT_ASSERT(capture->cv.wait_for(lk, 10s, [&] { return capture->pushes.count(key.toString()); }));
+        return capture->pushes.at(key.toString());
+    };
+
+    CPPUNIT_ASSERT(not push("other", "android", "audioCall", 0).isMember("notif_id"));
+    CPPUNIT_ASSERT(not push("audit-selected", "ios", "audioCall", 0).isMember("notif_id"));
+    const auto call = push("audit-selected", "android", "audioCall", 0);
+    const auto normal = push("audit-selected", "android", "private-type", 1);
+    const auto id = call["notif_id"].asString();
+    CPPUNIT_ASSERT(id.size() == 36 && id.substr(0, 4) == "dht-");
+    CPPUNIT_ASSERT(id.find_first_not_of("0123456789abcdef", 4) == std::string::npos);
+    CPPUNIT_ASSERT(normal.isMember("notif_id") && id != normal["notif_id"].asString());
+    CPPUNIT_ASSERT(not call["data"].isMember("notif_id"));
+    CPPUNIT_ASSERT_EQUAL(std::string("audioCall"), call["data"]["pt"].asString());
+    CPPUNIT_ASSERT_EQUAL(std::string("high"), call["android"]["priority"].asString());
+    CPPUNIT_ASSERT_EQUAL(std::string("normal"), normal["android"]["priority"].asString());
+
+    // Dispatch succeeds even though this gateway will later return HTTP 503.
+    Json::Value ping;
+    ping["key"] = clientConfig.push_token;
+    ping["client_id"] = "audit-selected";
+    ping["platform"] = "android";
+    ping["ping_id"] = "private-probe";
+    postJson(*serverProxy, clientConfig.proxy_server + "/node/pingPush", ping, 202);
+
+    std::unique_lock lk(capture->mutex);
+    CPPUNIT_ASSERT(capture->cv.wait_for(lk, 5s, [&] { return capture->audit.size() >= 6; }));
+    CPPUNIT_ASSERT_EQUAL(size_t(6), capture->audit.size());
+    const auto& pong = capture->pushes.at("private-probe");
+    const auto pingAuditId = pong["notif_id"].asString();
+    CPPUNIT_ASSERT(!pingAuditId.empty() && pingAuditId != id && pingAuditId != "private-probe");
+    CPPUNIT_ASSERT(pong["data"]["pong"].asBool());
+    CPPUNIT_ASSERT(!pong["data"].isMember("notif_id"));
+    std::string callTrace, pingTrace;
+    for (const auto& line : capture->audit) {
+        CPPUNIT_ASSERT(line.find("private-") == std::string::npos);
+        CPPUNIT_ASSERT(line.find("audit-selected") == std::string::npos);
+        CPPUNIT_ASSERT(line.find(call["data"]["key"].asString()) == std::string::npos);
+        if (line.find("notif_id=" + id) != std::string::npos)
+            callTrace += line + '\n';
+        if (line.find("notif_id=" + pingAuditId) != std::string::npos)
+            pingTrace += line + '\n';
+    }
+    CPPUNIT_ASSERT(callTrace.find("stage=proxy_attempt") != std::string::npos);
+    CPPUNIT_ASSERT(callTrace.find("kind=call") != std::string::npos);
+    CPPUNIT_ASSERT(callTrace.find("priority=high") != std::string::npos);
+    CPPUNIT_ASSERT(callTrace.find("stage=proxy_http status=503") != std::string::npos);
+    CPPUNIT_ASSERT(pingTrace.find("kind=ping") != std::string::npos);
+    CPPUNIT_ASSERT(pingTrace.find("stage=proxy_http status=503") != std::string::npos);
 #endif
 }
 

@@ -22,7 +22,7 @@ namespace dht {
 // Appended only: the values are serialized as integers by MSGPACK_ADD_ENUM,
 // so reordering would break compatibility with deployed proxies.
 enum class PushType { None = 0, Android, iOS, UnifiedPush, Huawei };
-}
+} // namespace dht
 MSGPACK_ADD_ENUM(dht::PushType)
 
 namespace Json {
@@ -49,6 +49,8 @@ struct OPENDHT_PUBLIC ProxyServerConfig
     std::string persistStatePath {};
     dht::crypto::Identity identity {};
     std::string bundleId {};
+    /** SHA-256 of the Android push client ID to audit. Zero disables tracing. */
+    h256 pushAuditClient {};
 };
 
 /**
@@ -318,8 +320,12 @@ private:
      * @param key of the device
      * @param json, the content to send
      */
-    bool sendPushNotification(
-        const std::string& key, Json::Value&& json, PushType type, bool highPriority, const std::string& topic);
+    bool sendPushNotification(const std::string& key,
+                              Json::Value&& json,
+                              PushType type,
+                              bool highPriority,
+                              const std::string& topic,
+                              std::string_view kind);
 
     /**
      * Send push notification with an expire timeout.
@@ -473,6 +479,9 @@ private:
     std::string bundleId_;
 
 #ifdef OPENDHT_PUSH_NOTIFICATIONS
+    h256 pushAuditClient_;
+    std::shared_ptr<log::Logger> pushAuditLogger_;
+
     struct Listener
     {
         sys_time_point expiration;
